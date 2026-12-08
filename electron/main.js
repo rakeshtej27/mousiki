@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, protocol, net, shell, screen, session, ipcMain } = require('electron');
 const readWallpaper = require('./wallpaper');
+const library = require('./library');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -40,11 +41,14 @@ else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); } });
   app.whenReady().then(() => {
     protocol.handle('app', (request) => {
-      const file = path.normalize(path.join(WWW, decodeURIComponent(new URL(request.url).pathname)));
+      const { pathname } = new URL(request.url);
+      if (pathname.startsWith('/_music/')) return library.serve(pathname.slice('/_music/'.length), request);
+      const file = path.normalize(path.join(WWW, decodeURIComponent(pathname)));
       if (!file.startsWith(WWW + path.sep)) return new Response('Forbidden', { status: 403 });
       return net.fetch(pathToFileURL(file).toString());
     });
     ipcMain.handle('wallpaper', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? readWallpaper() : null));
+    ipcMain.handle('scan-music', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? library.scan(app.getPath('music')) : []));
     session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(permission === 'persistent-storage' || permission === 'fullscreen'));
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     createWindow();

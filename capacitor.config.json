@@ -3,5 +3,15 @@
   "appName": "mousikí",
   "webDir": "www",
   "backgroundColor": "#050b08",
-  "ios": { "includePlugins": ["@capacitor/app"], "contentInset": "never" }
+  "ios": {
+    "includePlugins": [
+      "@capacitor/app"
+    ],
+    "contentInset": "never"
+  },
+  "plugins": {
+    "SystemBars": {
+      "insetsHandling": "disable"
+    }
+  }
 }

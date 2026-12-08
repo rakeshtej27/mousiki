@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { fromAndroid } from '../www/js/device.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatTime, parseLrc, shuffled, nameFromFile, cleanQuery, clampMinutes, formatMinutes, fadeFactor } from '../www/js/util.js';
@@ -86,4 +88,36 @@ test('swipe detection ignores taps, scrolling and slow drags', () => {
   assert.equal(swipeAction(30, 0, 100), null);
   assert.equal(swipeAction(-90, 80, 200), null);
   assert.equal(swipeAction(-200, 0, 1500), null);
+});
+
+test('Android songs become playable local tracks', () => {
+  const t = fromAndroid({ id: 7, uri: 'content://media/external/audio/media/7', title: 'Song', artist: '<unknown>', album: 'A', albumId: 3, name: 'x - y.mp3', size: 10, added: 5 }, (u) => `app:${u}`);
+  assert.equal(t.id, 'local:device:7');
+  assert.equal(t.type, 'local');
+  assert.equal(t.src, 'app:content://media/external/audio/media/7');
+  assert.equal(t.art, 'app:content://media/external/audio/albumart/3');
+  assert.equal(t.artist, 'x');
+  assert.equal(t.file, 'x - y.mp3:10');
+});
+
+test('desktop scan finds music and serves byte ranges only for scanned files', async () => {
+  const library = createRequire(import.meta.url)('../electron/library.js');
+  const dir = mkdtempSync(join(tmpdir(), 'mk-music-'));
+  mkdirSync(join(dir, 'album'));
+  const bytes = Buffer.alloc(40000, 1);
+  bytes.writeUInt32BE(0x01020304, 100);
+  writeFileSync(join(dir, 'album', 'one.MP3'), bytes);
+  writeFileSync(join(dir, 'notes.txt'), bytes);
+  writeFileSync(join(dir, 'tiny.mp3'), 'x');
+  const found = await library.scan(dir);
+  assert.deepEqual(found.map((f) => f.name), ['one.MP3']);
+  const ask = (range) => library.serve(found[0].id, new Request('http://x/', range ? { headers: { range } } : {}));
+  const part = await ask('bytes=100-103');
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get('content-range'), 'bytes 100-103/40000');
+  assert.deepEqual([...new Uint8Array(await part.arrayBuffer())], [1, 2, 3, 4]);
+  assert.equal((await (await ask()).arrayBuffer()).byteLength, 40000);
+  assert.equal((await ask('bytes=-10')).headers.get('content-range'), 'bytes 39990-39999/40000');
+  assert.equal((await ask('bytes=50000-')).status, 416);
+  assert.equal((await library.serve('../../etc/passwd', new Request('http://x/'))).status, 404);
 });

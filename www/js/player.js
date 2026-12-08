@@ -116,7 +116,8 @@ export class Player extends EventTarget {
     this.#metadata();
     try {
       let src = track.url;
-      if (track.type === 'local') {
+      if (track.src) src = track.src; // found on the device: played in place
+      else if (track.type === 'local') {
         const blob = await db.getBlob(track.id);
         if (token !== this.token) return;
         if (!blob) throw new Error('File is missing from storage');

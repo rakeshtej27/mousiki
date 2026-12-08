@@ -4,13 +4,16 @@ import { Player, BANDS } from './player.js';
 import { readTags } from './tags.js';
 import { formatTime, formatMinutes, clampMinutes, nameFromFile } from './util.js';
 import { initKeys } from './nav.js';
+import { initScreen } from './screen.js';
+import { canScan, scanDevice } from './device.js';
+import { VERSION } from './version.js';
 import { initSwipe, setSwipeMode, swipeMode } from './swipe.js';
 import { THEMES, look, applyLook, useImage, systemWallpaper } from './theme.js';
 
 const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
-const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', limit: 200,
+const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
   radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
@@ -163,34 +166,92 @@ async function importFiles(fileList) {
 }
 const pickFiles = () => $('#files').click();
 
+// ---- Music already on the device ----
+function mergeDevice(found) {
+  const imported = state.library.filter((t) => !t.device);
+  const copies = new Set(imported.map((t) => t.id));
+  const hidden = new Set(state.hidden);
+  const device = found.filter((t) => !hidden.has(t.id) && !copies.has(`local:${t.file}`));
+  const ids = new Set([...imported, ...device].map((t) => t.id));
+  for (const t of state.library) if (t.device && !ids.has(t.id)) player.forget(t.id);
+  state.library = [...imported, ...device];
+}
+
+let lastScan = 0;
+async function scan({ ask = false, announce = false } = {}) {
+  if (!canScan() || state.scanning) return;
+  state.scanning = true;
+  lastScan = Date.now();
+  const typing = () => document.activeElement?.id === 'search';
+  if (state.tab === 'library' && !typing()) render();
+  try {
+    const found = await scanDevice({ ask, thumbnail });
+    state.denied = false;
+    mergeDevice(found);
+    await db.set('deviceTracks', found);
+    if (announce) toast(found.length ? `Found ${found.length} songs` : 'No songs found on this device');
+  } catch (e) {
+    state.denied = e?.code === 'DENIED';
+    if (state.denied) mergeDevice([]);
+    if (announce) toast(state.denied ? 'Allow music access in your phone’s app settings' : 'The scan did not finish');
+  } finally {
+    state.scanning = false;
+    if ((state.tab === 'library' && !typing()) || state.tab === 'settings') render();
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.autoScan && Date.now() - lastScan > 15000) scan();
+});
+
 // ---- Views ----
+const SORTS = {
+  title: ['Title', (a, b) => a.title.localeCompare(b.title)],
+  artist: ['Artist', (a, b) => (a.artist || '').localeCompare(b.artist || '') || a.title.localeCompare(b.title)],
+  album: ['Album', (a, b) => (a.album || '').localeCompare(b.album || '') || a.title.localeCompare(b.title)],
+  recent: ['Recent', (a, b) => (b.added || 0) - (a.added || 0)],
+};
+
+function removeButton(t) {
+  return [button(t.device ? 'Hide from library' : 'Delete from library', async () => {
+    dialog.close();
+    if (t.device) {
+      state.hidden.push(t.id); // the file itself is never touched
+      await db.set('hidden', state.hidden);
+    } else await db.removeTrack(t.id);
+    state.library = state.library.filter((x) => x.id !== t.id);
+    player.forget(t.id);
+    render();
+  })];
+}
+
 function libraryView() {
-  const sorted = [...state.library].sort((a, b) => a.title.localeCompare(b.title));
+  const sorted = [...state.library].sort(SORTS[state.sort][1]);
   const results = h('div');
   const draw = () => {
     const q = state.filter.toLowerCase();
     const rows = sorted.filter((t) => !q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q));
-    results.replaceChildren(rows.length ? trackList(rows.slice(0, state.limit), (t) => [button('Delete from library', async () => {
-      dialog.close();
-      await db.removeTrack(t.id);
-      state.library = state.library.filter((x) => x.id !== t.id);
-      player.forget(t.id);
-      render();
-    })]) : h('p', { className: 'muted' }, 'No matches'));
+    results.replaceChildren(rows.length ? trackList(rows.slice(0, state.limit), removeButton) : h('p', { className: 'muted' }, 'No matches'));
     if (rows.length > state.limit) results.append(button('Show more', () => { state.limit += 200; draw(); }));
   };
+  const scanButton = (cls) => button(state.scanning ? 'Scanning…' : 'Scan device', () => scan({ ask: true, announce: true }), cls, 'discover');
   if (!sorted.length) {
-    return [h('h1', {}, 'Your music'), empty('Nothing here yet', 'Add songs from this device. They stay private and play offline.',
-      button('Add music', pickFiles, 'primary', 'plus'), button('Try radio', () => go('radio'), '', 'radio'))];
+    const text = state.scanning ? 'Looking for music on this device…'
+      : state.denied ? 'Allow music access to list the songs on this device.'
+      : canScan() ? 'No songs found on this device yet.' : 'Add songs from this device. They stay private and play offline.';
+    return [h('h1', {}, 'Your music'), h('div', { className: 'welcome' }, empty(state.scanning ? 'Scanning' : 'Nothing here yet', text,
+      canScan() && scanButton('primary'), button('Add music', pickFiles, canScan() ? '' : 'primary', 'plus'), button('Try radio', () => go('radio'), '', 'radio')))];
   }
   draw();
   const canFolder = 'webkitdirectory' in $('#folder') && !/Android|iPhone|iPad/i.test(navigator.userAgent);
-  return [h('h1', {}, 'Your music'),
+  return [h('div', { className: 'head' }, h('div', {}, h('h1', {}, 'Your music'),
+      h('p', { className: 'count' }, state.scanning ? 'Scanning…' : `${sorted.length} ${sorted.length === 1 ? 'song' : 'songs'}`)),
+      h('button', { type: 'button', className: 'icon play big', 'aria-label': 'Shuffle all', title: 'Shuffle all',
+        onclick: () => { player.setShuffle(true); player.setQueue(sorted, Math.floor(Math.random() * sorted.length)); } }, icon('shuffle'))),
     h('div', { className: 'search' }, h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Search', 'aria-label': 'Search your music', value: state.filter,
-      oninput: (e) => { state.filter = e.target.value; state.limit = 200; draw(); } })),
-    h('div', { className: 'row-actions' },
-      button('Shuffle', () => { player.setShuffle(true); player.setQueue(sorted, Math.floor(Math.random() * sorted.length)); }, 'primary', 'shuffle'),
-      button('Add', pickFiles, '', 'plus'), canFolder && button('Folder', () => $('#folder').click(), '', 'library')),
+      oninput: (e) => { state.filter = e.target.value; state.limit = 200; draw(); } }),
+      iconBtn('plus', 'Add music files', pickFiles, 'boxed'), canFolder && iconBtn('library', 'Add a folder', () => $('#folder').click(), 'boxed')),
+    h('div', { className: 'chips', role: 'group', 'aria-label': 'Sort by' }, Object.entries(SORTS).map(([key, [label]]) =>
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(state.sort === key), onclick: () => { state.sort = key; db.set('sort', key); render(); } }, label))),
     results];
 }
 
@@ -380,6 +441,12 @@ function settingsView() {
       h('label', { className: 'switch' }, 'Frosted glass', h('input', { type: 'checkbox', checked: look.surface === 'glass', onchange: (e) => applyLook({ surface: e.target.checked ? 'glass' : 'solid' }) }))),
     section('Equalizer', h('label', { className: 'switch' }, 'On (your own files)', h('input', { type: 'checkbox', checked: player.eqOn, onchange: (e) => player.setEq(e.target.checked) })),
       ...eqRows, button('Reset', () => { player.setEq(player.eqOn, BANDS.map(() => 0)); render(); })),
+    canScan() && section('Music on this device',
+      h('label', { className: 'switch' }, 'Scan automatically', h('input', { type: 'checkbox', checked: state.autoScan,
+        onchange: (e) => { state.autoScan = e.target.checked; db.set('autoScan', state.autoScan); if (state.autoScan) scan({ ask: true }); } })),
+      h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'),
+        state.hidden.length > 0 && button(`Show ${state.hidden.length} hidden`, async () => { state.hidden = []; await db.set('hidden', []); await scan({ announce: true }); })),
+      h('p', { className: 'muted' }, window.mousikiDesktop ? 'Looks in your Music folder.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
     section('Sleep timer', sleepControls()),
     section('Swipe to change songs',
       h('div', { className: 'row-actions', role: 'group', 'aria-label': 'Swipe to change songs' },
@@ -389,7 +456,7 @@ function settingsView() {
     section('Privacy', h('label', { className: 'switch' }, 'Look up lyrics and covers online', h('input', { type: 'checkbox', checked: state.online,
       onchange: (e) => { state.online = e.target.checked; db.set('online', state.online); } })),
       h('p', { className: 'muted' }, 'Sends song title and artist to LRCLIB and Apple.')),
-    section('About', h('p', { className: 'muted' }, 'mousikí 1.0.0. Radio: Radio Browser. Free music: Internet Archive. Lyrics: LRCLIB.'),
+    section('About', h('p', { className: 'muted' }, `mousikí ${VERSION}. Radio: Radio Browser. Free music: Internet Archive. Lyrics: LRCLIB.`),
       h('p', { className: 'muted' }, 'Keys: Space play/pause · arrows move · Ctrl+←/→ skip · / search · Esc back')))];
 }
 
@@ -421,19 +488,43 @@ function go(tab) {
 // ---- Mini player and Now Playing ----
 const playButton = (cls = '') => iconBtn(player.playing ? 'pause' : 'play', player.playing ? 'Pause' : 'Play', () => player.toggle(), `play ${cls}`);
 
+// iOS ignores volume set by a page, so no slider is shown there.
+const canSetVolume = !/iPhone|iPad/i.test(navigator.userAgent) && window.Capacitor?.getPlatform?.() !== 'ios'
+  && !(/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+
+function repeatButton(after) {
+  return h('span', { className: 'repeat' },
+    iconBtn('repeat', `Repeat: ${player.repeat}`, () => { player.cycleRepeat(); after(); }, player.repeat !== 'off' ? 'on' : ''),
+    player.repeat === 'one' && h('small', { 'aria-hidden': 'true' }, '1'));
+}
+
+// The bottom bar. Wide screens (PC, TV, tablet) get every control; phones keep play and next.
 function renderMini() {
   const t = player.current;
   mini.hidden = !t;
   if (!t) return;
+  const focused = mini.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : '';
+  const wide = (el) => { el.classList.add('wide'); return el; };
   mini.replaceChildren(
     h('button', { type: 'button', className: 'item', 'aria-label': 'Open now playing', onclick: openNow }, artBox(t.art), metaBox(t.title, t.artist)),
-    playButton(), iconBtn('next', 'Next', () => player.next()), h('span', { className: 'bar' }));
+    h('div', { className: 'transport' },
+      wide(iconBtn('shuffle', 'Shuffle', () => { player.setShuffle(!player.shuffle); renderMini(); }, player.shuffle ? 'on' : '')),
+      wide(iconBtn('prev', 'Previous', () => player.prev())),
+      playButton(), iconBtn('next', 'Next', () => player.next()),
+      wide(repeatButton(renderMini))),
+    canSetVolume ? h('label', { className: 'vol wide' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) })) : '',
+    h('span', { className: 'bar' }));
+  // Redrawing must not throw away the keyboard or TV remote focus.
+  if (focused) {
+    const again = [...mini.querySelectorAll('[aria-label]')].find((el) => el.getAttribute('aria-label') === focused || (focused.startsWith('Repeat') && el.getAttribute('aria-label').startsWith('Repeat')) || (/^(Play|Pause)$/.test(focused) && el.classList.contains('play')));
+    again?.focus({ preventScroll: true });
+  }
   updateTime();
 }
 
 let panel = 'lyrics', lyrics = null, lyricsId = '', lyricLine = -1;
 function openNow() { now.hidden = false; $('#app').inert = true; renderNow(); loadLyrics(); now.querySelector('.play')?.focus(); }
-function closeNow() { now.hidden = true; $('#app').inert = false; mini.querySelector('button')?.focus(); }
+function closeNow() { now.hidden = true; $('#app').inert = false; renderMini(); mini.querySelector('button')?.focus(); }
 
 function renderNow() {
   const t = player.current;
@@ -451,9 +542,9 @@ function renderNow() {
       h('div', { className: 'controls' },
         toggleBtn('shuffle', 'Shuffle', player.shuffle, () => player.setShuffle(!player.shuffle)),
         iconBtn('prev', 'Previous', () => player.prev()), playButton(), iconBtn('next', 'Next', () => player.next()),
-        h('span', { style: 'position:relative' }, toggleBtn('repeat', `Repeat: ${player.repeat}`, player.repeat !== 'off', () => player.cycleRepeat()), player.repeat === 'one' && h('small', { style: 'position:absolute;right:4px;top:2px;color:var(--accent)' }, '1'))),
+        repeatButton(renderNow)),
       // Phones control volume with hardware buttons (and iOS ignores page volume).
-      !/Android|iPhone|iPad/i.test(navigator.userAgent) && h('label', { className: 'vol' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) }))),
+      !/Android/i.test(navigator.userAgent) && canSetVolume && h('label', { className: 'vol' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) }))),
     h('div', { className: 'chips', style: 'justify-content:center' }, [['lyrics', 'Lyrics'], ['queue', 'Up next']].map(([k, label]) =>
       h('button', { type: 'button', className: 'chip', 'aria-pressed': String(panel === k), onclick: () => { panel = k; renderNow(); loadLyrics(); } }, label)),
       h('button', { type: 'button', className: 'chip', 'aria-pressed': String(!!(player.sleepAt || player.sleepAfterTrack)), onclick: () => sheet('Sleep timer', sleepControls()) }, 'Sleep')),
@@ -522,7 +613,7 @@ function updateTime() {
 }
 
 async function fillCover(t) {
-  if (!state.online || !t || t.art || t.type !== 'local') return;
+  if (!state.online || !t || t.art || t.type !== 'local' || t.device) return;
   try {
     const art = await sources.coverFor(t);
     if (!art) return;
@@ -575,7 +666,9 @@ window.addEventListener('offline', () => toast('You are offline. Your own files 
 
 async function init() {
   try {
-    [state.library, state.favorites, state.playlists, state.online] = await Promise.all([db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true)]);
+    [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort] = await Promise.all(
+      [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title')]);
+    if (canScan()) mergeDevice(await db.get('deviceTracks', [])); // last scan, shown at once
     await player.restore(state.library);
   } catch (e) {
     console.error(e);
@@ -584,6 +677,13 @@ async function init() {
   renderNav();
   render();
   renderMini();
+  initScreen();
+  if (state.autoScan && canScan()) {
+    // The permission question is asked once on its own; after that only when you press Scan.
+    const asked = await db.get('askedMusic', false).catch(() => true);
+    if (!asked) await db.set('askedMusic', true).catch(() => {});
+    scan({ ask: !asked });
+  }
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol) && !window.Capacitor?.isNativePlatform?.()) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 init();
