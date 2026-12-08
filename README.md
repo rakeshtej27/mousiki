@@ -23,35 +23,6 @@ A music player for phones, tablets, computers and TVs. One codebase, no accounts
 
 Not supported: Apple TV, and native Samsung (Tizen) or LG (webOS) packages.
 
-## Develop
-
-```
-npm install
-npm start          # desktop app
-npm run serve      # browser, http://localhost:8080
-npm test           # unit tests (ffmpeg needed for the tag tests)
-python tests/e2e.py   # browser tests (pip install playwright; playwright install chromium)
-```
-
-Android: `npm run android:setup`, then open `android` in Android Studio.
-iOS (on a Mac): `npm run ios:setup`, then open `ios/App/App.xcodeproj`.
-After changing files in `www`, run the same setup command again.
-
-## Release
-
-Push a tag such as `v1.0.0`. GitHub Actions builds every platform and attaches the files to a release.
-
-### Keep Android updates installable
-Each CI machine makes a new debug key, and Android refuses to update an app signed with a different key.
-Make one key once and store it as the repository secret `ANDROID_KEYSTORE_BASE64`:
-
-```
-keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -validity 10000 -dname "CN=mousiki"
-```
-
-PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\debug.keystore")) | Set-Clipboard`
-
-This is suitable for sideloading. A Play Store release needs a private release key with its own passwords.
 
 ## Good to know
 
