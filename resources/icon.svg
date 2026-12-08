@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#000000"/>
+  <!-- lyre: two arms, a crossbar, and strings that read as a sound level meter -->
+  <g fill="none" stroke="#ffffff" stroke-width="54" stroke-linecap="round">
+    <path d="M326 244C262 286 276 366 316 422C366 494 300 670 512 708"/>
+    <path d="M698 244C762 286 748 366 708 422C658 494 724 670 512 708"/>
+    <path d="M330 316H694" stroke-width="36"/>
+    <path d="M512 712V780M426 792H598" stroke-width="44"/>
+  </g>
+  <g stroke="#ffffff" stroke-width="28" stroke-linecap="round">
+    <path d="M428 470V580"/><path d="M484 390V630"/><path d="M540 434V606"/><path d="M596 494V560"/>
+  </g>
+</svg>

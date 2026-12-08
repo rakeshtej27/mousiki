@@ -1,0 +1,8 @@
+node_modules/
+dist/
+android/
+ios/
+build-ios/
+__pycache__/
+*.keystore
+.DS_Store

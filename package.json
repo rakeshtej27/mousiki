@@ -1,0 +1,72 @@
+{
+  "name": "mousiki",
+  "productName": "mousikí",
+  "version": "1.0.0",
+  "description": "A music player for your own files, internet radio and open music catalogs",
+  "author": "mousiki developers",
+  "license": "MIT",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "serve": "python3 -m http.server 8080 -d www",
+    "test": "node --test tests/*.test.mjs",
+    "vendor": "node scripts/vendor.js",
+    "dist:win": "electron-builder --win nsis portable zip --publish never",
+    "dist:linux": "electron-builder --linux AppImage deb --publish never",
+    "dist:mac": "electron-builder --mac dmg zip --publish never",
+    "android:setup": "npm run vendor && (test -d android || cap add android) && cap sync android && node scripts/patch-native.js android",
+    "ios:setup": "npm run vendor && (test -d ios || cap add ios) && cap sync ios && node scripts/patch-native.js ios"
+  },
+  "build": {
+    "appId": "app.mousiki.player",
+    "productName": "mousiki",
+    "artifactName": "mousiki-${version}-${os}-${arch}.${ext}",
+    "files": [
+      "electron/**",
+      "www/**",
+      "package.json",
+      "!node_modules/**"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "win": {
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "mousiki-${version}-setup.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "portable": {
+      "artifactName": "mousiki-${version}-portable.${ext}"
+    },
+    "linux": {
+      "icon": "build/icons",
+      "category": "AudioVideo",
+      "maintainer": "mousiki developers <noreply@example.com>"
+    },
+    "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.music",
+      "identity": null
+    },
+    "publish": null
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/ios": "^8.6.3",
+    "@capgo/capacitor-media-session": "^8.1.12",
+    "hls.js": "^1.7.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.6.3",
+    "@fontsource-variable/manrope": "^5.3.2",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "homepage": "https://example.com/mousiki"
+}

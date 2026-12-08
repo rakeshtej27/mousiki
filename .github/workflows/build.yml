@@ -1,0 +1,97 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm test
+
+  desktop:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, cmd: 'npm run dist:win' }
+          - { os: ubuntu-latest, cmd: 'npm run dist:linux' }
+          - { os: macos-latest, cmd: 'npm run dist:mac -- --x64 --arm64' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: ${{ matrix.cmd }}
+        env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.os }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.dmg
+          if-no-files-found: error
+
+  android:   # one APK for phones, tablets and Android TV / Google TV
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: 21 }
+      - name: Use a stable signing key if one is configured
+        env: { KEYSTORE: '${{ secrets.ANDROID_KEYSTORE_BASE64 }}' }
+        run: |
+          if [ -n "$KEYSTORE" ]; then mkdir -p ~/.android && echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore; fi
+      - run: npm ci
+      - run: npm run android:setup
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - run: mkdir out && cp android/app/build/outputs/apk/debug/app-debug.apk out/mousiki-android-and-tv.apk
+      - uses: actions/upload-artifact@v7
+        with: { name: android, path: out/*.apk, if-no-files-found: error }
+
+  ios:   # unsigned: must be signed with your Apple ID before it can be installed
+    needs: test
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npm run ios:setup
+      - run: xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build-ios CODE_SIGNING_ALLOWED=NO build
+      - run: |
+          mkdir -p Payload out
+          cp -R build-ios/Build/Products/Release-iphoneos/App.app Payload/
+          zip -qry out/mousiki-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v7
+        with: { name: ios, path: out/*.ipa, if-no-files-found: error }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { path: files, merge-multiple: true }
+      - uses: softprops/action-gh-release@v3
+        with: { files: files/*, generate_release_notes: true, fail_on_unmatched_files: true }
