@@ -1,7 +1,7 @@
 node_modules/
 dist/
-android/
-ios/
+/android/
+/ios/
 build-ios/
 __pycache__/
 *.keystore
