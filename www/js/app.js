@@ -25,7 +25,7 @@ function h(tag, props = {}, ...children) {
     else if (k in el && !k.startsWith('aria')) el[k] = v;
     else el.setAttribute(k, v);
   }
-  el.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  el.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false));
   return el;
 }
 const PATHS = {
@@ -34,7 +34,7 @@ const PATHS = {
   play: 'M8 5l11 7-11 7z', pause: 'M8 5h2v14H8zM14 5h2v14h-2z', next: 'M6 6l9 6-9 6zM18 6v12', prev: 'M18 6l-9 6 9 6zM6 6v12',
   shuffle: 'M3 7h3c5 0 7 10 12 10h3M3 17h3c2 0 3.500-1.500 4.500-3M14 9c1-1.200 2.500-2 4-2h3M18 4l3 3-3 3M18 14l3 3-3 3', repeat: 'M5 11V9a3 3 0 0 1 3-3h11M16 3l3 3-3 3M19 13v2a3 3 0 0 1-3 3H5M8 21l-3-3 3-3',
   more: 'M5 12h.01M12 12h.01M19 12h.01', down: 'M6 9l6 6 6-6', back: 'M15 6l-6 6 6 6', plus: 'M12 5v14M5 12h14', note: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM20 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
-  lyrics: 'M4 6h16M4 12h11M4 18h13', queue: 'M4 6h12M4 12h12M4 18h7M18 14v7M14.500 17.500h7', volume: 'M5 9v6h3l5 4V5L8 9zM17 9a4 4 0 0 1 0 6',
+  lyrics: 'M4 6h16M4 12h11M4 18h13', queue: 'M4 6h12M4 12h12M4 18h7M18 14v7M14.500 17.500h7', volume: 'M5 9v6h3l5 4V5L8 9zM17 9a4 4 0 0 1 0 6', moon: 'M20 14.500A8 8 0 0 1 9.500 4a8 8 0 1 0 10.500 10.500z',
 };
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -67,6 +67,16 @@ function toast(message) {
 }
 
 // ---- Dialogs (window.prompt does not exist in desktop shells) ----
+// Tapping the dimmed area outside a dialog closes it.
+{
+  let down = false;
+  dialog.addEventListener('pointerdown', (e) => { down = e.target === dialog && !insideBox(e); });
+  dialog.addEventListener('click', (e) => { if (down && e.target === dialog && !insideBox(e)) dialog.close(); down = false; });
+  function insideBox(e) {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  }
+}
 function sheet(title, ...content) {
   dialog.replaceChildren(h('h2', {}, title), h('div', { className: 'stack' }, ...content, button('Close', () => dialog.close())));
   if (!dialog.open) dialog.showModal();
@@ -94,26 +104,69 @@ const savePlaylists = () => db.set('playlists', state.playlists);
 
 function trackMenu(t, extra = []) {
   sheet(t.title,
-    button('Add to queue', () => { player.enqueue(t); dialog.close(); toast('Added to queue'); }, '', 'queue'),
+    button('Play next', () => { dialog.close(); queueUp(t); }, '', 'queue'),
     button(isFav(t) ? 'Remove from favorites' : 'Add to favorites', () => { dialog.close(); toggleFav(t); }, '', 'heart'),
     button('Add to playlist', () => sheet('Add to playlist',
       ...state.playlists.map((p) => button(p.name, async () => {
-        if (!p.tracks.some((x) => x.id === t.id)) p.tracks.push(slim(t));
-        await savePlaylists(); dialog.close(); toast(`Added to ${p.name}`); render();
+        const had = p.tracks.some((x) => x.id === t.id);
+        if (!had) p.tracks.push(slim(t));
+        await savePlaylists(); dialog.close(); toast(had ? `Already in ${p.name}` : `Added to ${p.name}`); render();
       })),
       button('New playlist', () => ask('New playlist', 'Name', async (name) => {
         state.playlists.push({ id: String(Date.now()), name, tracks: [slim(t)] });
-        await savePlaylists(); render();
+        await savePlaylists(); toast(`Added to ${name}`); render();
       }), 'primary', 'plus')), '', 'plus'),
     ...extra);
 }
 
+function queueUp(t) {
+  const n = player.enqueue(t);
+  toast(n === 0 ? `Playing ${t.title}` : n === 1 ? 'Playing next' : `Added to queue, ${n} songs ahead`);
+  if (!now.hidden && panel === 'queue') renderNow();
+}
+
+// Swipe a song sideways to put it next in the queue. Touch and pen only; a mouse keeps its normal clicks.
+function rowSwipe(li, t) {
+  let s = null;
+  const reset = () => { li.style.setProperty('--dx', '0px'); li.style.setProperty('--p', '0'); li.classList.remove('dragging', 'armed'); s = null; };
+  li.addEventListener('pointerdown', (e) => { s = e.pointerType === 'mouse' || e.target.closest('.icon') ? null : { x: e.clientX, y: e.clientY, on: false }; });
+  li.addEventListener('pointermove', (e) => {
+    if (!s) return;
+    const dx = e.clientX - s.x, dy = e.clientY - s.y;
+    if (!s.on) {
+      if (Math.abs(dx) < 12 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      s.on = true;
+      li.classList.add('dragging');
+      try { li.setPointerCapture(e.pointerId); } catch { /* not capturable */ }
+    }
+    const shift = Math.max(-120, Math.min(120, dx));
+    li.style.setProperty('--dx', `${shift}px`);
+    li.style.setProperty('--p', String(Math.max(0, Math.min(1, (Math.abs(shift) - 30) / 60))));
+    li.classList.toggle('left', shift < 0);
+    li.classList.toggle('armed', Math.abs(shift) >= 90);
+  });
+  li.addEventListener('pointerup', () => {
+    if (!s?.on) { s = null; return; }
+    const done = li.classList.contains('armed');
+    const stop = (e) => { e.stopPropagation(); e.preventDefault(); };
+    li.addEventListener('click', stop, { capture: true, once: true });
+    setTimeout(() => li.removeEventListener('click', stop, true), 80);
+    reset();
+    if (done) { navigator.vibrate?.(15); queueUp(t); }
+  });
+  li.addEventListener('pointercancel', reset);
+}
+
 function trackList(tracks, menuExtra) {
   const cur = player.current?.id;
-  return h('ul', { className: 'list' }, tracks.map((t, i) => h('li', { className: t.id === cur ? 'active' : '', 'data-id': t.id },
+  const rows = tracks.map((t, i) => { const li = h('li', { className: t.id === cur ? 'active' : '', 'data-id': t.id },
+    h('span', { className: 'swipe-hint', 'aria-hidden': 'true' }, icon('queue'), h('b', {}, 'Play next'), icon('queue')),
     h('button', { type: 'button', className: 'item', onclick: () => { player.setQueue(tracks, i); if (t.type === 'radio') sources.countRadioClick(t.id); } },
       artBox(t.art), metaBox(t.title, t.artist || 'Unknown artist'), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
-    iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, menuExtra?.(t) || [])))));
+    iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, menuExtra?.(t) || [])));
+    rowSwipe(li, t);
+    return li; });
+  return h('ul', { className: 'list' }, rows);
 }
 
 const empty = (title, text, ...actions) => h('div', { className: 'empty glass' }, h('img', { src: 'icons/logo.png', alt: '' }), h('h2', {}, title), h('p', {}, text), h('div', { className: 'row-actions', style: 'justify-content:center' }, ...actions));
@@ -423,6 +476,9 @@ function sleepControls() {
   show(chosen);
   return root;
 }
+player.addEventListener('sleep', () => {
+  for (const el of document.querySelectorAll('[aria-label="Sleep timer"]')) el.classList.toggle('on', sleepActive());
+});
 player.addEventListener('sleep', () => document.querySelectorAll('.sleep-status').forEach((el) => { el.textContent = sleepText(); }));
 
 function settingsView() {
@@ -499,6 +555,10 @@ function repeatButton(after) {
 }
 
 // The bottom bar. Wide screens (PC, TV, tablet) get every control; phones keep play and next.
+const sleepActive = () => !!(player.sleepAt || player.sleepAfterTrack);
+const sleepButton = () => iconBtn('moon', 'Sleep timer', () => sheet('Sleep timer', sleepControls()), sleepActive() ? 'on' : '');
+const likeButton = (t) => iconBtn('heart', isFav(t) ? 'Remove favorite' : 'Add favorite', () => toggleFav(t), isFav(t) ? 'on' : '');
+
 function renderMini() {
   const t = player.current;
   mini.hidden = !t;
@@ -512,19 +572,47 @@ function renderMini() {
       wide(iconBtn('prev', 'Previous', () => player.prev())),
       playButton(), iconBtn('next', 'Next', () => player.next()),
       wide(repeatButton(renderMini))),
+    h('div', { className: 'quick' }, sleepButton(), likeButton(t)),
     canSetVolume ? h('label', { className: 'vol wide' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) })) : '',
     h('span', { className: 'bar' }));
   // Redrawing must not throw away the keyboard or TV remote focus.
   if (focused) {
-    const again = [...mini.querySelectorAll('[aria-label]')].find((el) => el.getAttribute('aria-label') === focused || (focused.startsWith('Repeat') && el.getAttribute('aria-label').startsWith('Repeat')) || (/^(Play|Pause)$/.test(focused) && el.classList.contains('play')));
+    const again = [...mini.querySelectorAll('[aria-label]')].find((el) => el.getAttribute('aria-label') === focused || (focused.startsWith('Repeat') && el.getAttribute('aria-label').startsWith('Repeat')) || (/favorite$/.test(focused) && /favorite$/.test(el.getAttribute('aria-label'))) || (/^(Play|Pause)$/.test(focused) && el.classList.contains('play')));
     again?.focus({ preventScroll: true });
   }
   updateTime();
 }
 
-let panel = 'lyrics', lyrics = null, lyricsId = '', lyricLine = -1;
+let panel = 'lyrics', lyrics = null, lyricsId = '', lyricLine = -1, lyricsOpen = false;
+const lyricsSheet = $('#lyrics-sheet');
+const wideNow = () => matchMedia('(min-aspect-ratio: 1/1) and (min-width: 600px)').matches;
+function openLyrics() {
+  const t = player.current;
+  if (!t || t.type === 'radio') return toast('Lyrics are not available for live radio');
+  if (!lyrics && lyricsId === t.id && lyrics !== 'loading') return toast('No lyrics found for this song');
+  lyricsOpen = true;
+  renderLyrics();
+  lyricsSheet.inert = false;
+  lyricsSheet.classList.add('open');
+  loadLyrics();
+}
+function closeLyrics() {
+  if (!lyricsOpen) return false;
+  lyricsOpen = false;
+  lyricsSheet.classList.remove('open');
+  lyricsSheet.inert = true;
+  now.querySelector('[aria-label="Lyrics"]')?.focus();
+  return true;
+}
+function renderLyrics() {
+  const t = player.current;
+  if (!t) return;
+  lyricsSheet.replaceChildren(h('div', { className: 'lyrics-top' }, iconBtn('down', 'Close lyrics', closeLyrics), metaBox(t.title, t.artist)), lyricsBox(false));
+  lyricLine = -1;
+  updateTime();
+}
 function openNow() { now.hidden = false; $('#app').inert = true; renderNow(); loadLyrics(); now.querySelector('.play')?.focus(); }
-function closeNow() { now.hidden = true; $('#app').inert = false; renderMini(); mini.querySelector('button')?.focus(); }
+function closeNow() { closeLyrics(); now.hidden = true; $('#app').inert = false; renderMini(); mini.querySelector('button')?.focus(); }
 
 function renderNow() {
   const t = player.current;
@@ -536,7 +624,7 @@ function renderNow() {
     h('div', { className: 'head' }, iconBtn('down', 'Close', closeNow), h('span', { className: 'muted' }, live ? 'Live radio' : t.album || 'Now playing'), iconBtn('more', 'Options', () => trackMenu(t))),
     artBox(t.art, 'cover'),
     h('div', { className: 'panel glass' },
-      h('div', { className: 'head' }, metaBox(t.title, t.artist), iconBtn('heart', isFav(t) ? 'Remove favorite' : 'Add favorite', () => toggleFav(t), isFav(t) ? 'on' : '')),
+      h('div', { className: 'head' }, metaBox(t.title, t.artist), h('span', { className: 'pair' }, sleepButton(), iconBtn('heart', isFav(t) ? 'Remove favorite' : 'Add favorite', () => toggleFav(t), isFav(t) ? 'on' : ''))),
       !live && h('input', { type: 'range', id: 'seek', min: 0, max: 1000, value: 0, 'aria-label': 'Position', oninput: (e) => player.seek((e.target.value / 1000) * player.duration) }),
       !live && h('div', { className: 'times' }, h('span', { id: 'elapsed' }), h('span', { id: 'total' })),
       h('div', { className: 'controls' },
@@ -545,21 +633,21 @@ function renderNow() {
         repeatButton(renderNow)),
       // Phones control volume with hardware buttons (and iOS ignores page volume).
       !/Android/i.test(navigator.userAgent) && canSetVolume && h('label', { className: 'vol' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) }))),
-    h('div', { className: 'chips', style: 'justify-content:center' }, [['lyrics', 'Lyrics'], ['queue', 'Up next']].map(([k, label]) =>
-      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(panel === k), onclick: () => { panel = k; renderNow(); loadLyrics(); } }, label)),
-      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(!!(player.sleepAt || player.sleepAfterTrack)), onclick: () => sheet('Sleep timer', sleepControls()) }, 'Sleep')),
-    panel === 'lyrics' ? lyricsBox() : queueBox()));
+    h('div', { className: 'chips', style: 'justify-content:center' },
+      h('button', { type: 'button', className: 'chip', 'aria-label': 'Lyrics', 'aria-pressed': String(wideNow() && panel === 'lyrics'), onclick: () => { if (wideNow()) { panel = 'lyrics'; renderNow(); loadLyrics(); } else openLyrics(); } }, 'Lyrics'),
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(panel === 'queue'), onclick: () => { panel = panel === 'queue' ? 'lyrics' : 'queue'; renderNow(); } }, 'Up next'),),
+    wideNow() ? (panel === 'lyrics' ? lyricsBox() : queueBox()) : (panel === 'queue' ? queueBox() : null)));
   lyricLine = -1;
   updateTime();
   if (focusLabel) now.querySelector(`[aria-label="${CSS.escape(focusLabel)}"]`)?.focus({ preventScroll: true });
 }
 
-function lyricsBox() {
-  const box = h('div', { className: 'lyrics glass', id: 'lyrics' });
+function lyricsBox(glass = true) {
+  const box = h('div', { className: `lyrics${glass ? ' glass' : ''}`, id: 'lyrics' });
   if (player.current?.type === 'radio') box.append(h('p', {}, 'Lyrics are not available for live radio'));
   else if (!state.online && !lyrics) box.append(h('p', {}, 'Online lookups are off'));
   else if (lyrics === 'loading' || lyricsId !== player.current?.id) box.append(h('p', {}, 'Looking for lyrics…'));
-  else if (!lyrics) box.append(h('p', {}, 'No lyrics found'));
+  else if (!lyrics) box.append(h('p', {}, 'No lyrics found for this song'));
   else if (lyrics.synced.length) box.append(...lyrics.synced.map((l) => h('button', { type: 'button', onclick: () => player.seek(l.time) }, l.text || '♪')));
   else box.append(h('p', {}, lyrics.plain));
   return box;
@@ -577,6 +665,7 @@ async function loadLyrics() {
   lyricsId = t.id;
   lyrics = 'loading';
   if (!now.hidden) renderNow();
+  if (lyricsOpen) renderLyrics();
   // Wait briefly for the duration, which helps match the right version of a song.
   for (let i = 0; i < 20 && !player.duration && player.current === t; i++) await new Promise((r) => setTimeout(r, 150));
   let found = null, failed = false;
@@ -584,6 +673,7 @@ async function loadLyrics() {
   if (lyricsId !== t.id) return;
   lyrics = found;
   if (!now.hidden) renderNow();
+  if (lyricsOpen) renderLyrics();
   if (failed) lyricsId = ''; // try again next time
 }
 
@@ -599,12 +689,13 @@ function updateTime() {
     $('#elapsed').textContent = formatTime(player.time);
     $('#total').textContent = formatTime(d);
   }
-  if (panel === 'lyrics' && lyrics?.synced?.length && lyricsId === player.current?.id) {
+  if (lyrics?.synced?.length && lyricsId === player.current?.id && (lyricsOpen || (wideNow() && panel === 'lyrics'))) {
     let i = -1;
     while (i + 1 < lyrics.synced.length && lyrics.synced[i + 1].time <= player.time + 0.2) i++;
     if (i !== lyricLine) {
       lyricLine = i;
       const box = $('#lyrics');
+      if (!box) return;
       [...box.children].forEach((el, n) => el.classList.toggle('on', n === i));
       const on = box.children[i];
       if (on) box.scrollTop = on.offsetTop - box.offsetTop - box.clientHeight / 2 + on.clientHeight / 2;
@@ -630,6 +721,7 @@ player.addEventListener('track', () => {
   const t = player.current;
   view.querySelectorAll('li[data-id]').forEach((li) => li.classList.toggle('active', li.dataset.id === t?.id));
   if (!now.hidden) { renderNow(); loadLyrics(); }
+  if (lyricsOpen) { if (t && t.type !== 'radio') renderLyrics(); else closeLyrics(); }
   fillCover(t);
 });
 player.addEventListener('state', () => { document.body.classList.toggle('playing', player.playing); renderMini(); if (!now.hidden) renderNow(); });
@@ -640,6 +732,7 @@ player.addEventListener('message', (e) => toast(e.detail));
 // ---- Global events ----
 function back() {
   if (dialog.open) { dialog.close(); return true; }
+  if (closeLyrics()) return true;
   if (!now.hidden) { closeNow(); return true; }
   if (state.discover.album && state.tab === 'discover') { state.discover.album = null; render(); return true; }
   if (state.tab !== 'library') { go('library'); return true; }
@@ -650,6 +743,29 @@ initKeys(player, { back, search: () => { if (!$('#search')) go('library'); $('#s
 if (window.Capacitor?.getPlatform?.() === 'android') {
   const App = window.capacitorExports.registerPlugin('App');
   App.addListener('backButton', () => { if (!back()) App.minimizeApp(); });
+}
+// Swipe up on the player for lyrics, down on the lyrics to put them away.
+{
+  let g = null;
+  const begin = (e, atEdge) => { const t = e.touches[0]; g = e.touches.length === 1 ? { x: t.clientX, y: t.clientY, edge: atEdge() } : null; };
+  const vertical = (e) => { const t = e.changedTouches[0]; return g && { dx: t.clientX - g.x, dy: t.clientY - g.y }; };
+  now.addEventListener('touchstart', (e) => {
+    if (e.target.closest('input, .list, .chips, .icon, dialog')) { g = null; return; }
+    begin(e, () => now.scrollHeight - now.scrollTop - now.clientHeight < 4);
+  }, { passive: true });
+  now.addEventListener('touchend', (e) => {
+    const d = vertical(e);
+    const edge = g?.edge;
+    g = null;
+    if (d && edge && !wideNow() && d.dy < -70 && -d.dy > Math.abs(d.dx) * 1.6) openLyrics();
+  }, { passive: true });
+  lyricsSheet.addEventListener('touchstart', (e) => begin(e, () => ($('#lyrics')?.scrollTop || 0) < 2), { passive: true });
+  lyricsSheet.addEventListener('touchend', (e) => {
+    const d = vertical(e);
+    const top = g?.edge;
+    g = null;
+    if (d && top && d.dy > 90 && d.dy > Math.abs(d.dx) * 1.6) closeLyrics();
+  }, { passive: true });
 }
 initSwipe((action) => {
   if (!player.current) return;

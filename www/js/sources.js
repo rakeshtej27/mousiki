@@ -15,7 +15,7 @@ async function getJson(url, ms = 9000) {
 }
 
 // ---- Radio Browser (several mirrors, so one being down is not fatal) ----
-const MIRRORS = ['de1', 'de2', 'nl1', 'at1', 'all'].map((s) => `https://${s}.api.radio-browser.info`);
+const MIRRORS = ['de1', 'de2', 'nl1', 'at1', 'fi1', 'all'].map((s) => `https://${s}.api.radio-browser.info`);
 let mirror = 0;
 async function radioApi(path) {
   let last;

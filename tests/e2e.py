@@ -61,7 +61,11 @@ with sync_playwright() as p:
     page.screenshot(path=shots / 'phone-library.png')
 
     page.get_by_role('button', name='Open now playing').click()
-    expect(page.locator('#lyrics button.on')).to_have_text('Sample line one')
+    assert page.locator('#now .lyrics').count() == 0, 'phones keep lyrics off the player page'
+    page.get_by_role('button', name='Lyrics', exact=True).click()
+    expect(page.locator('#lyrics-sheet #lyrics button.on')).to_have_text('Sample line one')
+    page.get_by_role('button', name='Close lyrics').click()
+    expect(page.locator('#lyrics-sheet.open')).to_have_count(0)
     page.wait_for_timeout(500)
     art = page.locator('#now .cover').bounding_box()
     assert abs(art['width'] - art['height']) < 2 and art['width'] > 180, ('cover art not square', art)

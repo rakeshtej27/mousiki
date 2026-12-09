@@ -1,7 +1,7 @@
 {
   "name": "mousiki",
   "productName": "mousikí",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "A music player for your own files, internet radio and open music catalogs",
   "author": "mousiki developers",
   "license": "MIT",
@@ -25,7 +25,8 @@
       "electron/**",
       "www/**",
       "package.json",
-      "!node_modules/**"
+      "!node_modules",
+      "!**/node_modules/**"
     ],
     "directories": {
       "output": "dist",
@@ -52,7 +53,11 @@
       "category": "public.app-category.music",
       "identity": null
     },
-    "publish": null
+    "publish": null,
+    "compression": "maximum",
+    "electronLanguages": [
+      "en-US"
+    ]
   },
   "dependencies": {
     "@capacitor/android": "^8.6.3",

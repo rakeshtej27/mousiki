@@ -12,6 +12,7 @@ export class Player extends EventTarget {
     this.pos = -1; // position inside this.order
     this.shuffle = false;
     this.repeat = 'off';
+    this.queuedEnd = 0; // end of the songs added with Add to queue
     this.volume = 1;
     this.gains = BANDS.map(() => 0);
     this.eqOn = false;
@@ -69,16 +70,21 @@ export class Player extends EventTarget {
     this.order = this.shuffle ? shuffled(tracks.length, start) : [...tracks.keys()];
     this.pos = this.shuffle ? 0 : start;
     this.failures = 0;
+    this.queuedEnd = 0;
     this.emit('queue');
     if (play) { this.wantPlay = true; return this.load(); }
   }
 
+  /** Adds a song to play next. Several adds line up in the order they were added, ahead of the rest. */
   enqueue(track) {
-    if (!this.current) return this.setQueue([track]);
+    if (!this.current) { this.setQueue([track]); return 0; }
     this.queue.push(track);
-    this.order.push(this.queue.length - 1);
+    const at = Math.min(this.order.length, Math.max(this.pos + 1, this.queuedEnd));
+    this.order.splice(at, 0, this.queue.length - 1);
+    this.queuedEnd = at + 1;
     this.emit('queue');
     this.save();
+    return at - this.pos;
   }
 
   /** Drop deleted tracks from the queue. */
@@ -87,6 +93,7 @@ export class Player extends EventTarget {
     const keep = this.order.map((i) => this.queue[i]).filter((t) => t.id !== id);
     this.queue = keep;
     this.order = [...keep.keys()];
+    this.queuedEnd = 0;
     if (cur?.id === id) {
       this.stop();
       this.pos = -1;
@@ -238,6 +245,7 @@ export class Player extends EventTarget {
       this.order = on ? shuffled(this.queue.length, cur) : [...this.queue.keys()];
       this.pos = on ? 0 : cur;
     }
+    this.queuedEnd = 0;
     this.emit('queue');
     this.save();
   }

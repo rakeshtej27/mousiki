@@ -22,7 +22,7 @@ export function initSwipe(onSwipe) {
     const { clientX: x, clientY: y } = e.touches[0];
     // Leave sliders, scrolling chip rows, dialogs and the system's edge gestures alone.
     if (x < 24 || x > window.innerWidth - 24) return;
-    if (e.target.closest('input, select, dialog, .chips')) return;
+    if (e.target.closest('input, select, dialog, .chips, li[data-id], #lyrics-sheet')) return;
     if (swipeMode === 'player' && !e.target.closest('#now, #mini')) return;
     start = { x, y, at: e.timeStamp };
   }, { passive: true });

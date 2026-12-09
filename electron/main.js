@@ -8,6 +8,9 @@ const { pathToFileURL } = require('url');
 const WWW = path.join(__dirname, '..', 'www');
 let win;
 
+// The app name has an accent, which makes an invalid User-Agent header for some radio servers.
+app.userAgentFallback = app.userAgentFallback.replace(/mousik\S*\/(\S+)/, 'mousiki/$1');
+
 // A real origin (instead of file://) so modules, storage and fetch behave as on the web.
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 
@@ -49,6 +52,16 @@ else {
     });
     ipcMain.handle('wallpaper', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? readWallpaper() : null));
     ipcMain.handle('scan-music', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? library.scan(app.getPath('music')) : []));
+    // Many radio stations and playlists do not send CORS headers; without them the page cannot read HLS streams.
+    session.defaultSession.webRequest.onHeadersReceived((details, done) => {
+      const headers = details.responseHeaders || {};
+      const has = (name) => Object.keys(headers).some((k) => k.toLowerCase() === name);
+      if (details.url.startsWith('https://') && details.resourceType !== 'mainFrame' && !has('access-control-allow-origin')) {
+        headers['Access-Control-Allow-Origin'] = ['*'];
+        if (!has('access-control-allow-headers')) headers['Access-Control-Allow-Headers'] = ['*'];
+      }
+      done({ responseHeaders: headers });
+    });
     session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(permission === 'persistent-storage' || permission === 'fullscreen'));
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     createWindow();
