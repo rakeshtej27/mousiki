@@ -33,7 +33,8 @@ def mock(route):
     if 'de1.api.radio-browser' in u: return route.abort()  # first mirror down: app must fall over to the next
     if '/stations/search' in u:
         return js([{'stationuuid': str(i), 'name': n, 'country': 'Sample', 'tags': 'jazz,calm', 'url_resolved': f'https://stream.test/{i}.mp3', 'url': '', 'hls': 0, 'favicon': ''}
-                   for i, n in enumerate(['Green Room FM', '<img src=x onerror=alert(1)>', 'Late Hours Radio'])])
+                   for i, n in enumerate(['Green Room FM', '<img src=x onerror=alert(1)>', 'Late Hours Radio'])
+                   if (__import__('urllib.parse').parse.parse_qs(__import__('urllib.parse').parse.urlparse(u).query).get('name', [''])[0] or '').lower() in n.lower()])
     if 'stream.test' in u: return route.fulfill(body=tone, content_type='audio/mpeg')
     if 'advancedsearch' in u: return js({'response': {'docs': [{'identifier': f'demo{i}', 'title': f'Sample Album {i + 1}', 'creator': 'Sample Artist'} for i in range(8)]}})
     if '/metadata/' in u: return js({'files': [{'name': '01 first.mp3', 'title': 'First'}, {'name': '02 second.mp3', 'title': 'Second'}]})
@@ -77,6 +78,19 @@ with sync_playwright() as p:
     nav('Favorites'); expect(page.locator('#view li')).to_have_count(1)
 
     page.wait_for_timeout(3500)  # let messages clear
+    nav('Radio'); expect(page.locator('#view li')).to_have_count(3)
+    # searching filters live, and clearing the box brings every station back
+    page.locator('#search').press_sequentially('late'); expect(page.locator('#view li')).to_have_count(1)
+    expect(page.locator('#search')).to_be_focused()
+    page.locator('#search').fill(''); expect(page.locator('#view li')).to_have_count(3)
+    # a station can be hidden and brought back
+    page.get_by_role('button', name='Options for Late Hours Radio').click(); page.get_by_role('button', name='Hide this station').click()
+    expect(page.locator('#view li')).to_have_count(2)
+    nav('Settings'); page.get_by_role('button', name='Show 1 hidden station').click()
+    page.get_by_role('button', name='Bass boost', exact=True).click()
+    expect(page.get_by_role('button', name='Bass boost', exact=True)).to_have_attribute('aria-pressed', 'true')
+    expect(page.locator('.eq input').first).to_have_value('8')
+    page.get_by_role('button', name='Flat', exact=True).click(); expect(page.locator('.eq input').first).to_have_value('0')
     nav('Radio'); expect(page.locator('#view li')).to_have_count(3)
     page.get_by_role('button', name='Green Room FM Sample').click(); playing()
     page.screenshot(path=shots / 'phone-radio.png')

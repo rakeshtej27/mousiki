@@ -14,7 +14,7 @@ const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
 const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
-  playlist: null, radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
+  playlist: null, hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
 function h(tag, props = {}, ...children) {
@@ -329,15 +329,32 @@ function libraryView() {
 let radioRun = 0;
 async function loadRadio() {
   const run = ++radioRun;
-  state.radio.rows = 'loading';
-  render();
+  // Keep the current list on screen while a new search loads, so typing is not interrupted.
+  if (!Array.isArray(state.radio.rows)) { state.radio.rows = 'loading'; render(); }
   try {
     const rows = await sources.searchRadio(state.radio);
     if (run === radioRun) state.radio.rows = rows;
   } catch {
     if (run === radioRun) state.radio.rows = 'error';
   }
-  if (state.tab === 'radio') render();
+  if (run !== radioRun) return;
+  if (state.tab === 'radio') {
+    const field = document.activeElement?.id === 'search' ? document.activeElement : null;
+    const at = field?.selectionStart;
+    render();
+    if (field) { const next = $('#search'); next?.focus(); try { next.setSelectionRange(at, at); } catch { /* search fields may not allow it */ } }
+  }
+}
+
+let radioTimer = 0;
+function searchRadioSoon(value) {
+  clearTimeout(radioTimer);
+  radioTimer = setTimeout(() => {
+    const name = value.trim();
+    if (name === state.radio.name && Array.isArray(state.radio.rows)) return;
+    state.radio.name = name;
+    loadRadio();
+  }, 350);
 }
 
 function radioView() {
@@ -347,10 +364,15 @@ function radioView() {
   const names = new Intl.DisplayNames(['en'], { type: 'region' });
   const countries = [...new Set([region, 'IN', 'US', 'GB', 'GR', 'DE', 'FR', 'BR', 'JP', 'AU', 'CA', 'ES'].filter(Boolean))];
   const input = h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Station name', 'aria-label': 'Search stations', value: r.name,
-    onkeydown: (e) => { if (e.key === 'Enter') { r.name = e.target.value.trim(); loadRadio(); } } });
+    oninput: (e) => searchRadioSoon(e.target.value),
+    onkeydown: (e) => { if (e.key === 'Enter') { clearTimeout(radioTimer); r.name = e.target.value.trim(); loadRadio(); } } });
+  const shown = Array.isArray(r.rows) ? r.rows.filter((x) => !state.hiddenRadio.includes(x.id)) : [];
+  const hideStation = (t) => [button('Hide this station', async () => {
+    state.hiddenRadio.push(t.id); await db.set('hiddenRadio', state.hiddenRadio); dialog.close(); toast('Station hidden. Bring it back in Settings.'); render();
+  })];
   const body = r.rows === 'error' ? empty('Radio is unreachable', 'Check your connection, then try again.', button('Retry', loadRadio, 'primary'))
     : !Array.isArray(r.rows) ? h('p', { className: 'muted' }, 'Loading stations…')
-    : r.rows.length ? trackList(r.rows) : h('p', { className: 'muted' }, 'No stations match');
+    : shown.length ? trackList(shown, hideStation) : h('p', { className: 'muted' }, r.rows.length ? 'All of these stations are hidden' : 'No stations match');
   return [h('div', { className: 'head' }, h('h1', {}, 'Radio'), iconBtn('plus', 'Add a stream address', () => ask('Stream address', 'https://…', (url) => {
       if (!/^https:\/\//i.test(url)) return toast('The address must start with https://');
       const station = { id: `url:${url}`, type: 'radio', title: new URL(url).hostname, artist: 'Custom stream', url, art: '' };
@@ -512,6 +534,14 @@ player.addEventListener('sleep', () => {
 });
 player.addEventListener('sleep', () => document.querySelectorAll('.sleep-status').forEach((el) => { el.textContent = sleepText(); }));
 
+// Gains in dB for 60 Hz, 230 Hz, 910 Hz, 3.6 kHz and 14 kHz.
+const EQ_PRESETS = {
+  Flat: [0, 0, 0, 0, 0], 'Bass boost': [8, 5, 0, 0, 0], 'Treble boost': [0, 0, 0, 5, 8], Vocal: [-3, 0, 4, 3, 0],
+  Rock: [5, 3, -2, 3, 5], Pop: [-2, 2, 4, 2, -2], Jazz: [3, 2, -2, 2, 4], Classical: [4, 2, -1, 2, 3],
+  Electronic: [6, 3, 0, 2, 5], 'Hip hop': [7, 5, -1, 2, 3], Acoustic: [4, 2, 1, 3, 3], Loudness: [6, 2, -2, 2, 6],
+  'Spoken word': [-4, -1, 4, 4, -2], 'Late night': [-4, -1, 2, 3, -3],
+};
+
 function settingsView() {
   const eqRows = BANDS.map((f, i) => {
     const out = h('span', {}, `${player.gains[i]} dB`);
@@ -527,6 +557,9 @@ function settingsView() {
       wallpaperControls(),
       h('label', { className: 'switch' }, 'Frosted glass', h('input', { type: 'checkbox', checked: look.surface === 'glass', onchange: (e) => applyLook({ surface: e.target.checked ? 'glass' : 'solid' }) }))),
     section('Equalizer', h('label', { className: 'switch' }, 'On (your own files)', h('input', { type: 'checkbox', checked: player.eqOn, onchange: (e) => player.setEq(e.target.checked) })),
+      h('div', { className: 'chips', role: 'group', 'aria-label': 'Equalizer presets' }, Object.entries(EQ_PRESETS).map(([name, gains]) =>
+        h('button', { type: 'button', className: 'chip', 'aria-pressed': String(gains.every((g, i) => g === player.gains[i])),
+          onclick: () => { player.setEq(true, gains); render(); } }, name))),
       ...eqRows, button('Reset', () => { player.setEq(player.eqOn, BANDS.map(() => 0)); render(); })),
     canScan() && section('Music on this device',
       h('label', { className: 'switch' }, 'Scan automatically', h('input', { type: 'checkbox', checked: state.autoScan,
@@ -534,6 +567,9 @@ function settingsView() {
       h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'),
         state.hidden.length > 0 && button(`Show ${state.hidden.length} hidden`, async () => { state.hidden = []; await db.set('hidden', []); await scan({ announce: true }); })),
       h('p', { className: 'muted' }, window.mousikiDesktop ? 'Looks in your Music folder.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
+    section('Radio', state.hiddenRadio.length
+      ? h('div', { className: 'row-actions' }, button(`Show ${state.hiddenRadio.length} hidden ${state.hiddenRadio.length === 1 ? 'station' : 'stations'}`, async () => { state.hiddenRadio = []; await db.set('hiddenRadio', []); render(); }))
+      : h('p', { className: 'muted' }, 'Hide a station from its ⋯ menu in Radio. Hidden stations are listed here.')),
     section('Sleep timer', sleepControls()),
     section('Swipe to change songs',
       h('div', { className: 'row-actions', role: 'group', 'aria-label': 'Swipe to change songs' },
@@ -827,6 +863,7 @@ async function init() {
   try {
     [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort] = await Promise.all(
       [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title')]);
+    state.hiddenRadio = await db.get('hiddenRadio', []);
     if (canScan()) mergeDevice(await db.get('deviceTracks', [])); // last scan, shown at once
     await player.restore(state.library);
   } catch (e) {
