@@ -95,7 +95,9 @@ test('Android songs become playable local tracks', () => {
   assert.equal(t.id, 'local:device:7');
   assert.equal(t.type, 'local');
   assert.equal(t.src, 'app:content://media/external/audio/media/7');
-  assert.equal(t.art, 'app:content://media/external/audio/albumart/3');
+  assert.equal(t.uri, 'content://media/external/audio/media/7');
+  assert.equal(t.albumId, 3);
+  assert.equal(t.art, '');
   assert.equal(t.artist, 'x');
   assert.equal(t.file, 'x - y.mp3:10');
 });

@@ -371,6 +371,9 @@ export class Player extends EventTarget {
     }
   }
 
+  /** Call after a song's artwork arrives late. */
+  refreshMetadata() { this.#metadata(); }
+
   #metadata() {
     const t = this.current;
     if (!t) return;

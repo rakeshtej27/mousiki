@@ -177,7 +177,10 @@ with sync_playwright() as p:
         for i in range(1, 6): cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x + dx * i / 5, 'y': y}]})
         cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []}); m.wait_for_timeout(400)
     mini_y = lambda: m.locator('#mini').bounding_box()['y'] + 20
-    swipe(-200, mini_y()); expect(title).to_have_text('Night Ferry')
+    swipe(-200, mini_y()); expect(title).to_have_text('Olive Hour')  # on by default for the player
+    swipe(200, mini_y()); expect(title).to_have_text('Night Ferry')
+    m.locator('#nav button', has_text='Settings').click(); m.get_by_role('button', name='Off', exact=True).click()
+    swipe(-200, mini_y()); expect(title).to_have_text('Night Ferry')  # off means off
     m.locator('#nav button', has_text='Settings').click(); m.get_by_role('button', name='On the player').click()
     swipe(-200, mini_y()); expect(title).to_have_text('Olive Hour')
     swipe(200, mini_y()); expect(title).to_have_text('Night Ferry')

@@ -1,5 +1,5 @@
-// Swipe left for the next song, right for the previous one. Touch screens only, off unless turned on.
-const read = () => { try { return localStorage.getItem('swipe') || 'off'; } catch { return 'off'; } };
+// Swipe left for the next song, right for the previous one. Touch screens only, on the player by default; the setting can turn it off or widen it.
+const read = () => { try { return localStorage.getItem('swipe') || 'player'; } catch { return 'off'; } };
 export let swipeMode = read(); // 'off' | 'player' | 'anywhere'
 export function setSwipeMode(mode) {
   swipeMode = mode;

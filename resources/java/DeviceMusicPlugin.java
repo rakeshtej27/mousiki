@@ -3,6 +3,12 @@ package app.mousiki.player;
 import android.Manifest;
 import android.content.ContentUris;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.util.Base64;
+import android.util.Size;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
@@ -48,6 +54,38 @@ public class DeviceMusicPlugin extends Plugin {
         } else {
             call.reject("Music access is not allowed", "DENIED");
         }
+    }
+
+    /** Cover art for one song, as a small inline picture. Empty when the song has none. */
+    @PluginMethod
+    public void art(PluginCall call) {
+        String uri = call.getString("uri");
+        Long albumId = call.getLong("albumId", 0L);
+        JSObject result = new JSObject();
+        result.put("data", "");
+        if (uri == null || getPermissionState(alias()) != PermissionState.GRANTED) {
+            call.resolve(result);
+            return;
+        }
+        Bitmap bitmap = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                bitmap = getContext().getContentResolver().loadThumbnail(Uri.parse(uri), new Size(400, 400), null);
+            } else if (albumId != null && albumId > 0) {
+                Uri albumArt = ContentUris.withAppendedId(Uri.parse("content://media/external/audio/albumart"), albumId);
+                try (InputStream in = getContext().getContentResolver().openInputStream(albumArt)) {
+                    if (in != null) bitmap = BitmapFactory.decodeStream(in);
+                }
+            }
+            if (bitmap != null) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out);
+                result.put("data", "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP));
+            }
+        } catch (Exception e) {
+            // No picture for this song.
+        }
+        call.resolve(result);
     }
 
     private void query(PluginCall call) {

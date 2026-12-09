@@ -5,7 +5,7 @@ import { readTags } from './tags.js';
 import { formatTime, formatMinutes, clampMinutes, nameFromFile } from './util.js';
 import { initKeys } from './nav.js';
 import { initScreen } from './screen.js';
-import { canScan, scanDevice } from './device.js';
+import { canScan, scanDevice, deviceArt } from './device.js';
 import { VERSION } from './version.js';
 import { initSwipe, setSwipeMode, swipeMode } from './swipe.js';
 import { THEMES, look, applyLook, useImage, systemWallpaper } from './theme.js';
@@ -14,7 +14,7 @@ const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
 const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
-  radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
+  playlist: null, radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
 function h(tag, props = {}, ...children) {
@@ -157,6 +157,23 @@ function rowSwipe(li, t) {
   li.addEventListener('pointercancel', reset);
 }
 
+// Songs found on the device get their cover art when their row comes into view.
+async function giveArt(t, show) {
+  if (t.art) return;
+  const src = await deviceArt(t);
+  if (!src) return;
+  t.art = src;
+  show(src);
+}
+const artWatcher = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    artWatcher.unobserve(e.target);
+    const li = e.target;
+    giveArt(li._track, (src) => li.querySelector('.art')?.replaceChildren(h('img', { src, alt: '' })));
+  }
+}, { rootMargin: '300px' }) : null;
+
 function trackList(tracks, menuExtra) {
   const cur = player.current?.id;
   const rows = tracks.map((t, i) => { const li = h('li', { className: t.id === cur ? 'active' : '', 'data-id': t.id },
@@ -165,6 +182,7 @@ function trackList(tracks, menuExtra) {
       artBox(t.art), metaBox(t.title, t.artist || 'Unknown artist'), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
     iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, menuExtra?.(t) || [])));
     rowSwipe(li, t);
+    if (t.device && !t.art) { li._track = t; artWatcher?.observe(li); }
     return li; });
   return h('ul', { className: 'list' }, rows);
 }
@@ -389,26 +407,39 @@ function discoverView() {
       : h('div', { className: 'grid' }, d.items.map((i) => h('button', { type: 'button', className: 'card', onclick: () => openAlbum(i) }, artBox(i.art), metaBox(i.title, i.artist))))];
 }
 
+function playlistView(p) {
+  const tracks = p.tracks.map(resolve).filter(Boolean);
+  const missing = p.tracks.length - tracks.length;
+  return [h('div', { className: 'head' }, iconBtn('back', 'Back to playlists', () => { state.playlist = null; render(); }),
+      iconBtn('more', `Options for ${p.name}`, () => sheet(p.name,
+        button('Rename', () => ask('Rename playlist', p.name, async (n) => { p.name = n; await savePlaylists(); render(); })),
+        button('Delete playlist', () => sheet(`Delete “${p.name}”?`, button('Delete', async () => {
+          state.playlists = state.playlists.filter((x) => x !== p); state.playlist = null; await savePlaylists(); dialog.close(); render();
+        }, 'primary')))))),
+    h('h1', {}, p.name),
+    h('p', { className: 'count' }, `${tracks.length} ${tracks.length === 1 ? 'song' : 'songs'}${missing ? `, ${missing} not on this device` : ''}`),
+    tracks.length ? h('div', { className: 'row-actions' },
+      button('Play', () => { player.setShuffle(false); player.setQueue(tracks); }, 'primary', 'play'),
+      button('Shuffle', () => { player.setShuffle(true); player.setQueue(tracks, Math.floor(Math.random() * tracks.length)); }, '', 'shuffle')) : null,
+    tracks.length ? trackList(tracks, (t) => [button('Remove from this playlist', async () => {
+      p.tracks = p.tracks.filter((x) => x.id !== t.id); await savePlaylists(); dialog.close(); render();
+    })]) : empty('This playlist is empty', 'Open the ⋯ menu on any song and choose Add to playlist.')];
+}
+
 function favoritesView() {
+  const open = state.playlists.find((p) => p.id === state.playlist);
+  if (open) return playlistView(open);
   const favs = state.favorites.map(resolve).filter(Boolean);
   return [h('h1', {}, 'Favorites'),
     favs.length ? trackList(favs) : empty('No favorites yet', 'Tap the heart on anything you want to keep close.'),
     h('div', { className: 'head' }, h('h2', {}, 'Playlists'), iconBtn('plus', 'New playlist', () => ask('New playlist', 'Name', async (name) => {
       state.playlists.push({ id: String(Date.now()), name, tracks: [] }); await savePlaylists(); render();
     }))),
-    state.playlists.map((p) => {
-      const tracks = p.tracks.map(resolve).filter(Boolean);
-      return h('section', {}, h('div', { className: 'head' }, h('h2', {}, p.name), h('span', {},
-        iconBtn('play', `Play ${p.name}`, () => tracks.length ? player.setQueue(tracks) : toast('This playlist is empty')),
-        iconBtn('more', `Options for ${p.name}`, () => sheet(p.name,
-          button('Rename', () => ask('Rename playlist', p.name, async (n) => { p.name = n; await savePlaylists(); render(); })),
-          button('Delete playlist', () => sheet(`Delete “${p.name}”?`, button('Delete', async () => {
-            state.playlists = state.playlists.filter((x) => x !== p); await savePlaylists(); dialog.close(); render();
-          }, 'primary')))))),
-      ), tracks.length ? trackList(tracks, (t) => [button('Remove from this playlist', async () => {
-        p.tracks = p.tracks.filter((x) => x.id !== t.id); await savePlaylists(); dialog.close(); render();
-      })]) : h('p', { className: 'muted' }, 'Empty. Add songs from their ⋯ menu.'));
-    })];
+    state.playlists.length ? h('ul', { className: 'list playlists' }, state.playlists.map((p) => h('li', {},
+      h('button', { type: 'button', className: 'item', 'aria-label': `Open ${p.name}`, onclick: () => { state.playlist = p.id; render(); view.scrollTop = 0; } },
+        h('span', { className: 'art' }, icon('queue')), metaBox(p.name, `${p.tracks.length} ${p.tracks.length === 1 ? 'song' : 'songs'}`), icon('back')),
+      iconBtn('play', `Play ${p.name}`, () => { const t = p.tracks.map(resolve).filter(Boolean); t.length ? player.setQueue(t) : toast('This playlist is empty'); })
+    ))) : h('p', { className: 'muted' }, 'No playlists yet. Tap + to make one.')];
 }
 
 function wallpaperControls() {
@@ -534,6 +565,7 @@ function render() {
 }
 function go(tab) {
   state.tab = tab;
+  state.playlist = null;
   if (tab === 'discover') state.discover.album = null;
   renderNav();
   view.replaceChildren();
@@ -704,6 +736,10 @@ function updateTime() {
 }
 
 async function fillCover(t) {
+  if (t?.device && !t.art) {
+    giveArt(t, () => { if (player.current?.id !== t.id) return; renderMini(); if (!now.hidden) renderNow(); player.refreshMetadata(); });
+    return;
+  }
   if (!state.online || !t || t.art || t.type !== 'local' || t.device) return;
   try {
     const art = await sources.coverFor(t);
@@ -733,6 +769,7 @@ player.addEventListener('message', (e) => toast(e.detail));
 function back() {
   if (dialog.open) { dialog.close(); return true; }
   if (closeLyrics()) return true;
+  if (state.tab === 'favorites' && state.playlist) { state.playlist = null; render(); return true; }
   if (!now.hidden) { closeNow(); return true; }
   if (state.discover.album && state.tab === 'discover') { state.discover.album = null; render(); return true; }
   if (state.tab !== 'library') { go('library'); return true; }
@@ -771,6 +808,12 @@ initSwipe((action) => {
   if (!player.current) return;
   if (action === 'next') player.next();
   else player.prev(true);
+  if (!now.hidden) {
+    const cover = now.querySelector('.cover');
+    cover?.classList.remove('from-left', 'from-right');
+    void cover?.offsetWidth;
+    cover?.classList.add(action === 'next' ? 'from-right' : 'from-left');
+  }
 });
 for (const id of ['#files', '#folder']) $(id).addEventListener('change', (e) => { importFiles(e.target.files).finally(() => { e.target.value = ''; }); });
 document.addEventListener('dragover', (e) => { e.preventDefault(); view.classList.add('drop'); });

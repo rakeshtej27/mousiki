@@ -342,3 +342,12 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 #mini .quick svg { width: 20px; height: 20px; }
 #mini .quick .icon:not(.on) { color: var(--muted); }
 @media (max-width: 759px) { #mini { gap: 0; padding-right: 6px; } #mini .quick .icon { width: 34px; height: 34px; } }
+
+/* ---- Playlists you open, and the swipe on the player ---- */
+.playlists li > .item > svg.back { width: 18px; height: 18px; transform: rotate(180deg); color: var(--muted); flex: none; fill: none; stroke: currentColor; }
+.playlists .art svg { width: 22px; height: 22px; fill: none; stroke: currentColor; }
+@keyframes from-right { from { opacity: .3; transform: translateX(36px); } }
+@keyframes from-left { from { opacity: .3; transform: translateX(-36px); } }
+.cover.from-right { animation: from-right .28s ease both; }
+.cover.from-left { animation: from-left .28s ease both; }
+@media (prefers-reduced-motion: reduce) { .cover.from-right, .cover.from-left { animation: none; } }

@@ -18,16 +18,40 @@ export function fromAndroid(song, toUrl) {
     artist: known(song.artist) || fallback.artist,
     album: known(song.album),
     added: song.added || 0,
-    src: toUrl(song.uri),
-    art: song.albumId ? toUrl(`content://media/external/audio/albumart/${song.albumId}`) : '',
+    src: toUrl(song.uri), uri: song.uri, albumId: song.albumId || 0, art: '',
   };
 }
 
 let plugin;
+const native = () => (plugin ||= window.capacitorExports.registerPlugin('DeviceMusic'));
 async function scanAndroid(ask) {
-  plugin ||= window.capacitorExports.registerPlugin('DeviceMusic');
+  native();
   const { songs } = await plugin.scan({ ask });
   return songs.map((s) => fromAndroid(s, (uri) => window.Capacitor.convertFileSrc(uri)));
+}
+
+// Cover art is asked for song by song as rows scroll into view, three at a time, and remembered.
+const artJobs = new Map();
+let busy = 0;
+const waiting = [];
+const slot = () => new Promise((go) => { const run = () => { busy++; go(); }; busy < 3 ? run() : waiting.push(run); });
+const release = () => { busy--; waiting.shift()?.(); };
+export function deviceArt(track) {
+  if (!android() || !track.uri) return Promise.resolve('');
+  if (!artJobs.has(track.id)) {
+    artJobs.set(track.id, (async () => {
+      const key = `art:${track.id}`;
+      const saved = await db.get(key, null).catch(() => null);
+      if (saved !== null) return saved;
+      await slot();
+      let data = '';
+      try { data = (await native().art({ uri: track.uri, albumId: track.albumId })).data || ''; } catch { /* no picture */ }
+      finally { release(); }
+      db.set(key, data).catch(() => {});
+      return data;
+    })());
+  }
+  return artJobs.get(track.id);
 }
 
 /** Looks like a File to the tag reader, but only downloads the bytes it asks for. */
