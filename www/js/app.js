@@ -337,24 +337,34 @@ async function loadRadio() {
   } catch {
     if (run === radioRun) state.radio.rows = 'error';
   }
-  if (run !== radioRun) return;
-  if (state.tab === 'radio') {
-    const field = document.activeElement?.id === 'search' ? document.activeElement : null;
-    const at = field?.selectionStart;
-    render();
-    if (field) { const next = $('#search'); next?.focus(); try { next.setSelectionRange(at, at); } catch { /* search fields may not allow it */ } }
-  }
+  if (run !== radioRun || state.tab !== 'radio') return;
+  // Only the results are redrawn. The search box is never rebuilt, so typing is not disturbed.
+  const box = $('#radio-results');
+  if (box) box.replaceChildren(radioBody()); else render();
 }
 
 let radioTimer = 0;
+let composing = false; // Korean, Japanese and Chinese keyboards build a letter over several key presses
 function searchRadioSoon(value) {
   clearTimeout(radioTimer);
+  if (composing) return;
   radioTimer = setTimeout(() => {
     const name = value.trim();
     if (name === state.radio.name && Array.isArray(state.radio.rows)) return;
     state.radio.name = name;
     loadRadio();
-  }, 350);
+  }, 600);
+}
+
+function radioBody() {
+  const r = state.radio;
+  const shown = Array.isArray(r.rows) ? r.rows.filter((x) => !state.hiddenRadio.includes(x.id)) : [];
+  const hideStation = (t) => [button('Hide this station', async () => {
+    state.hiddenRadio.push(t.id); await db.set('hiddenRadio', state.hiddenRadio); dialog.close(); toast('Station hidden. Bring it back in Settings.'); render();
+  })];
+  return r.rows === 'error' ? empty('Radio is unreachable', 'Check your connection, then try again.', button('Retry', loadRadio, 'primary'))
+    : !Array.isArray(r.rows) ? h('p', { className: 'muted' }, 'Loading stations…')
+    : shown.length ? trackList(shown, hideStation) : h('p', { className: 'muted' }, r.rows.length ? 'All of these stations are hidden' : 'No stations match');
 }
 
 function radioView() {
@@ -365,14 +375,10 @@ function radioView() {
   const countries = [...new Set([region, 'IN', 'US', 'GB', 'GR', 'DE', 'FR', 'BR', 'JP', 'AU', 'CA', 'ES'].filter(Boolean))];
   const input = h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Station name', 'aria-label': 'Search stations', value: r.name,
     oninput: (e) => searchRadioSoon(e.target.value),
-    onkeydown: (e) => { if (e.key === 'Enter') { clearTimeout(radioTimer); r.name = e.target.value.trim(); loadRadio(); } } });
-  const shown = Array.isArray(r.rows) ? r.rows.filter((x) => !state.hiddenRadio.includes(x.id)) : [];
-  const hideStation = (t) => [button('Hide this station', async () => {
-    state.hiddenRadio.push(t.id); await db.set('hiddenRadio', state.hiddenRadio); dialog.close(); toast('Station hidden. Bring it back in Settings.'); render();
-  })];
-  const body = r.rows === 'error' ? empty('Radio is unreachable', 'Check your connection, then try again.', button('Retry', loadRadio, 'primary'))
-    : !Array.isArray(r.rows) ? h('p', { className: 'muted' }, 'Loading stations…')
-    : shown.length ? trackList(shown, hideStation) : h('p', { className: 'muted' }, r.rows.length ? 'All of these stations are hidden' : 'No stations match');
+    oncompositionstart: () => { composing = true; clearTimeout(radioTimer); },
+    oncompositionend: (e) => { composing = false; searchRadioSoon(e.target.value); },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) { clearTimeout(radioTimer); r.name = e.target.value.trim(); loadRadio(); } } });
+  const body = h('div', { id: 'radio-results' }, radioBody());
   return [h('div', { className: 'head' }, h('h1', {}, 'Radio'), iconBtn('plus', 'Add a stream address', () => ask('Stream address', 'https://…', (url) => {
       if (!/^https:\/\//i.test(url)) return toast('The address must start with https://');
       const station = { id: `url:${url}`, type: 'radio', title: new URL(url).hostname, artist: 'Custom stream', url, art: '' };
@@ -380,10 +386,10 @@ function radioView() {
       if (!isFav(station)) toggleFav(station);
     }, 'url'))),
     h('div', { className: 'search' }, input,
-      h('select', { 'aria-label': 'Country', onchange: (e) => { r.country = e.target.value; loadRadio(); } },
+      h('select', { 'aria-label': 'Country', onchange: (e) => { r.country = e.target.value; render(); loadRadio(); } },
         h('option', { value: '' }, 'World'), countries.map((c) => h('option', { value: c, selected: c === r.country }, names.of(c))))),
     h('div', { className: 'chips' }, ['', 'pop', 'rock', 'jazz', 'classical', 'lofi', 'news', 'bollywood', 'electronic'].map((tag) =>
-      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(r.tag === tag), onclick: () => { r.tag = tag; loadRadio(); } }, (tag || 'popular').replace(/^./, (c) => c.toUpperCase())))),
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(r.tag === tag), onclick: () => { r.tag = tag; render(); loadRadio(); } }, (tag || 'popular').replace(/^./, (c) => c.toUpperCase())))),
     body];
 }
 

@@ -80,6 +80,23 @@ with sync_playwright() as p:
     page.wait_for_timeout(3500)  # let messages clear
     nav('Radio'); expect(page.locator('#view li')).to_have_count(3)
     # searching filters live, and clearing the box brings every station back
+    searches = []; page.on('request', lambda r: searches.append(r.url) if '/stations/search' in r.url else None)
+    page.locator('#search').evaluate("el => { el.dataset.same = 'yes'; }")
+    before = len(searches)
+    page.locator('#search').press_sequentially('late', delay=120); page.wait_for_timeout(1500)
+    assert len(searches) - before == 1, f'one search for the whole word, got {len(searches) - before}'
+    expect(page.locator('#view li')).to_have_count(1)
+    expect(page.locator('#search')).to_have_value('late'); expect(page.locator('#search')).to_have_attribute('data-same', 'yes')
+    # a Korean-style keyboard builds each letter over several input events: no search until the word is finished
+    page.locator('#search').fill('')
+    page.wait_for_timeout(900); before = len(searches)
+    page.locator('#search').evaluate("""el => { const fire = (t, v) => { if (v !== undefined) el.value = v; el.dispatchEvent(t.startsWith('composition') ? new CompositionEvent(t, { bubbles: true, data: el.value }) : new Event(t, { bubbles: true })); };
+      fire('compositionstart'); for (const v of ['ㅋ', '코', '콜', '콜ㅁ']) fire('input', v); }""")
+    page.wait_for_timeout(1000); assert len(searches) == before, 'no search while a letter is still being composed'
+    page.locator('#search').evaluate("el => { el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: el.value })); }")
+    page.wait_for_timeout(1000); assert len(searches) == before + 1
+    expect(page.locator('#search')).to_have_value('콜ㅁ')
+    page.locator('#search').fill(''); page.wait_for_timeout(900)
     page.locator('#search').press_sequentially('late'); expect(page.locator('#view li')).to_have_count(1)
     expect(page.locator('#search')).to_be_focused()
     page.locator('#search').fill(''); expect(page.locator('#view li')).to_have_count(3)
