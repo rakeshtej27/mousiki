@@ -1,7 +1,7 @@
 // Playback engine: queue, shuffle/repeat, error recovery, equalizer, sleep timer, system media controls.
 import * as db from './db.js';
-import { deviceUrl, resetServer, markServerFailed, getRoute } from './device.js';
-import * as device from './device.js';
+import { pickRoute, playUrl, markNativeFailed, getRoute } from './device.js';
+import { NativeAudio } from './native-audio.js';
 import { shuffled, clampMinutes, fadeFactor } from './util.js';
 
 export const BANDS = [60, 230, 910, 3600, 14000];
@@ -29,7 +29,9 @@ export class Player extends EventTarget {
     // Two elements: the equalizer can only process local files (remote audio without CORS goes silent).
     this.localEl = new Audio();
     this.remoteEl = new Audio();
-    for (const el of [this.localEl, this.remoteEl]) this.#wire(el);
+    this.nativeEl = new NativeAudio(); // songs on an Android phone: played by Android's own player
+    this.route = '';
+    for (const el of [this.localEl, this.remoteEl, this.nativeEl]) this.#wire(el);
     this.el = this.localEl;
     this.#mediaSession();
     // Watchdog: a song that claims to play but whose clock has stopped is restarted where it froze.
@@ -131,15 +133,15 @@ export class Player extends EventTarget {
     clearTimeout(this.retryTimer);
     this.stop();
     if (!track) return;
-    this.el = track.type === 'local' ? this.localEl : this.remoteEl;
+    this.route = track.src ? pickRoute(track, this.legacy.has(track.id)) : '';
+    this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' ? this.localEl : this.remoteEl;
     this.#volume(this.volume * (this.sleepAt ? fadeFactor(this.sleepLeft) : 1));
     this.emit('track');
     this.#metadata();
     try {
       let src = track.url;
       if (track.src) {
-        src = await deviceUrl(track, this.legacy.has(track.id)); // found on the device: played in place
-        if (token !== this.token) return;
+        src = playUrl(track, this.route); // found on the device: played in place
       } else if (track.type === 'local') {
         const blob = await db.getBlob(track.id);
         if (token !== this.token) return;
@@ -178,7 +180,7 @@ export class Player extends EventTarget {
   stop() {
     this.hls?.destroy();
     this.hls = null;
-    for (const el of [this.localEl, this.remoteEl]) {
+    for (const el of [this.localEl, this.remoteEl, this.nativeEl]) {
       el.pause();
       el.removeAttribute('src');
       el.load();
@@ -240,7 +242,7 @@ export class Player extends EventTarget {
 
   #record(track, reason) {
     const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
-    this.log.unshift({ at: Date.now(), title: track.title, kind: track.src ? `${kind} via ${device.lastRoute || '?'} route` : kind, reason });
+    this.log.unshift({ at: Date.now(), title: track.title, kind: track.src ? `${kind} via ${this.route} route` : kind, reason });
     this.log.length = Math.min(this.log.length, 30);
     db.set('playlog', this.log).catch(() => {});
   }
@@ -261,8 +263,9 @@ export class Player extends EventTarget {
       // A damaged spot in the file is stepped over; a file that streams badly is read in full on the last try.
       const at = this.time + (e?.code === 3 ? this.retries * 2 : 0);
       if (track.src) {
-        if (getRoute() === 'auto') { markServerFailed(); this.legacy.add(track.id); } // switch routes at once, not after a wait
-        else if (this.retries === 1) resetServer();
+        // A failure in Android's player switches to the older route at once, for this song and the rest of the session.
+        if (getRoute() === 'auto' && this.route === 'native') { markNativeFailed(); this.legacy.add(track.id); }
+        else if (this.retries === 2) this.legacy.add(track.id);
       }
       this.emit('message', track.type === 'local' ? `Hiccup, picking up again (${this.retries}/2)` : `Connection problem, retrying (${this.retries}/2)`);
       this.retryTimer = setTimeout(() => this.load(at), (track.type === 'local' ? 250 : 1500) * this.retries);
@@ -310,7 +313,7 @@ export class Player extends EventTarget {
 
   get sleepLeft() { return this.sleepAt ? Math.max(0, this.sleepAt - Date.now()) : 0; }
 
-  #volume(v) { this.localEl.volume = this.remoteEl.volume = v; }
+  #volume(v) { this.localEl.volume = this.remoteEl.volume = this.nativeEl.volume = v; }
 
   #sleepTick() {
     if (!this.sleepAt) return;
@@ -328,6 +331,7 @@ export class Player extends EventTarget {
   setEq(on, gains = this.gains) {
     this.eqOn = on;
     this.gains = gains.slice();
+    this.nativeEl.setEq(on, this.gains); // Android's player has its own equalizer
     if (on && !this.ctx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;

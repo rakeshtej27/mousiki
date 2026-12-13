@@ -9,9 +9,6 @@
     ],
     "contentInset": "never"
   },
-  "android": {
-    "allowMixedContent": true
-  },
   "plugins": {
     "SystemBars": {
       "insetsHandling": "disable"

@@ -3,6 +3,7 @@
 import * as db from './db.js';
 import { readTags } from './tags.js';
 import { nameFromFile } from './util.js';
+import { NativeAudio } from './native-audio.js';
 
 const android = () => window.Capacitor?.getPlatform?.() === 'android';
 export const canScan = () => !!window.mousikiDesktop?.scanMusic || android();
@@ -23,58 +24,39 @@ export function fromAndroid(song, toUrl) {
 }
 
 let plugin;
-let serverBase = '';
-let serverFailed = false; // set when a song failed through the app's server: the rest of the session uses the older route
-/** Forget the address of the on-phone server so the next song asks for it again. */
-export function resetServer() { serverBase = ''; }
-export function markServerFailed() { serverFailed = true; }
+let nativeFailed = false; // set when a song failed in the native player: the rest of the session uses the older route
+export function markNativeFailed() { nativeFailed = true; }
 
-/** Which route songs on the phone are played through: 'auto' (server, older route if it fails), 'server' or 'old'. */
+/** How songs on the phone are played: 'auto' (Android's own player, the older route if it fails), 'native' or 'old'. */
 export function getRoute() { try { return localStorage.getItem('route') || 'auto'; } catch { return 'auto'; } }
-export function setRoute(mode) { serverFailed = false; try { localStorage.setItem('route', mode); } catch { /* not saved */ } }
-export let lastRoute = '';
+export function setRoute(mode) { nativeFailed = false; try { localStorage.setItem('route', mode); } catch { /* not saved */ } }
 
-async function urlFor(track, route) {
-  if (route === 'server') {
-    native();
-    serverBase ||= (await plugin.server()).base;
-    return serverBase + String(track.uri).split('/').pop();
-  }
-  return window.Capacitor.convertFileSrc(track.uri);
-}
-
-/**
- * Where to play a song found on the device from. The app's own server answers range requests properly, which is
- * what long files need; the older route (Capacitor's file handler) is the fallback and can be chosen in Settings.
- */
-export async function deviceUrl(track, legacy = false) {
-  if (!android() || !track.uri) return track.src;
+/** 'native' = Android's player, 'old' = the web view reading the file, 'file' = a song with a ready-made address. */
+export function pickRoute(track, legacy = false) {
+  if (!android() || !track.uri) return 'file';
   const mode = getRoute();
-  let route = mode === 'old' || legacy || (mode === 'auto' && serverFailed) ? 'old' : 'server';
-  try {
-    const url = await urlFor(track, route);
-    lastRoute = route;
-    return url;
-  } catch {
-    route = 'old';
-    lastRoute = route;
-    return urlFor(track, route);
-  }
+  return mode === 'old' || legacy || (mode === 'auto' && nativeFailed) ? 'old' : 'native';
+}
+export function playUrl(track, route) {
+  if (route === 'native') return track.uri;
+  if (route === 'old') return window.Capacitor.convertFileSrc(track.uri);
+  return track.src;
 }
 
 /** Plays the first song of the phone through each route and reports what happened, for finding what goes wrong. */
 export async function selfTest(track, say) {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (const route of ['server', 'old']) {
-    say(`— ${route === 'server' ? 'App server' : 'Older route'} —`);
-    let url;
-    try { url = await urlFor(track, route); } catch (e) { say(`no address: ${e.message || e}`); continue; }
-    try {
-      const r = await fetch(url, { headers: { Range: 'bytes=0-1' } });
-      say(`range request: HTTP ${r.status}, Content-Range ${r.headers.get('content-range')}, length ${r.headers.get('content-length')}`);
-      await r.arrayBuffer();
-    } catch (e) { say(`range request failed: ${e.message || e}`); }
-    const el = new Audio();
+  for (const route of ['native', 'old']) {
+    say(`— ${route === 'native' ? 'Android player' : 'Older route'} —`);
+    const url = playUrl(track, route);
+    if (route === 'old') {
+      try {
+        const r = await fetch(url, { headers: { Range: 'bytes=0-1' } });
+        say(`range request: HTTP ${r.status}, Content-Range ${r.headers.get('content-range')}`);
+        await r.arrayBuffer();
+      } catch (e) { say(`range request failed: ${e.message || e}`); }
+    }
+    const el = route === 'native' ? new NativeAudio() : new Audio();
     el.preload = 'auto';
     let failure = '';
     el.addEventListener('error', () => { failure = `error code ${el.error?.code} ${el.error?.message || ''}`; });
@@ -86,10 +68,12 @@ export async function selfTest(track, say) {
       await wait(3000);
       say(`after 3 s: at ${el.currentTime.toFixed(1)} s of ${Number.isFinite(el.duration) ? el.duration.toFixed(0) : '?'} s`);
       if (Number.isFinite(el.duration) && el.duration > 20) {
+        const target = el.duration * 0.6;
         const before = performance.now();
-        el.currentTime = el.duration * 0.6;
+        el.currentTime = target;
         await wait(3000);
-        say(`jump to 60%: now at ${el.currentTime.toFixed(0)} s, ${el.currentTime > el.duration * 0.6 ? 'playing' : 'stuck'} (${Math.round(performance.now() - before)} ms)`);
+        const moved = el.currentTime - target;
+        say(`jump to 60%: now at ${el.currentTime.toFixed(1)} s, ${moved > 1.5 ? 'kept playing' : 'STUCK'} (${Math.round(performance.now() - before)} ms)`);
       }
     } catch (e) { say(`could not play: ${e.name || ''} ${e.message || e}`); }
     if (failure) say(failure);

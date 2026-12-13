@@ -559,15 +559,16 @@ function playbackTools() {
   const out = h('pre', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, testText);
   return h('div', {},
     h('div', { className: 'row-actions', role: 'group', 'aria-label': 'How songs on this phone are played' },
-      [['auto', 'Automatic'], ['server', 'App server'], ['old', 'Older route']].map(([mode, label]) =>
+      [['auto', 'Automatic'], ['native', 'Android player'], ['old', 'Older route']].map(([mode, label]) =>
         h('button', { type: 'button', className: 'chip', 'aria-pressed': String(route === mode), onclick: () => { setRoute(mode); render(); } }, label))),
-    h('p', { className: 'muted' }, 'If songs stutter, skip or freeze, try another route. Automatic uses the app server and switches if it fails.'),
+    h('p', { className: 'muted' }, 'How songs on this phone are played. Automatic uses Android’s own player and switches to the older route if it fails. If songs stutter, skip or freeze, try another.'),
     h('div', { className: 'row-actions' },
       button('Test playback', async (e) => {
         const self = e.currentTarget;
         const song = state.library.find((t) => t.device);
         if (!song) { toast('No song from this phone to test'); return; }
         self.disabled = true; testText = '';
+        player.pause(); player.stop(); // the phone has one player: stop the current song first
         try { await selfTest(song, (line) => { testText += line + '\n'; out.textContent = testText; }); } finally { self.disabled = false; }
       }),
       button('Copy result', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${testText}`); toast('Copied'); } catch { toast('Could not copy'); } })),

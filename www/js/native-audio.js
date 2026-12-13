@@ -1,0 +1,130 @@
+// Looks like an <audio> element to the player, but plays through Android's own media player (the NativePlayer
+// plugin). The web view's player cannot reliably jump around inside long files, and the system can pause it.
+const plugin = () => (NativeAudio.plugin ||= window.capacitorExports.registerPlugin('NativePlayer'));
+
+export class NativeAudio extends EventTarget {
+  constructor() {
+    super();
+    this.error = null;
+    this.readyState = 0;
+    this.networkState = 0;
+    this.preload = '';
+    this._src = '';
+    this._gen = 0;
+    this._paused = true;
+    this._time = 0;
+    this._dur = NaN;
+    this._vol = 1;
+    this._sent = 1;
+    this._loading = Promise.resolve(false);
+    this._timer = 0;
+    this._wired = false;
+  }
+
+  get paused() { return this._paused; }
+  get ended() { return false; }
+  get currentTime() { return this._time; }
+  set currentTime(t) {
+    this._time = t;
+    plugin().seek({ ms: Math.max(0, Math.round(t * 1000)) }).catch(() => {});
+    this._fire('timeupdate');
+  }
+  get duration() { return this._dur; }
+  get volume() { return this._vol; }
+  set volume(v) {
+    this._vol = v;
+    if (Math.abs(v - this._sent) < 0.005) return;
+    this._sent = v;
+    plugin().setVolume({ volume: v }).catch(() => {});
+  }
+  get src() { return this._src; }
+  set src(uri) { this._open(uri); }
+
+  getAttribute(name) { return name === 'src' && this._src ? this._src : null; }
+  removeAttribute(name) {
+    if (name !== 'src' || !this._src) return;
+    this._gen++;
+    this._src = '';
+    this._paused = true;
+    this._stopTimer();
+    this._loading = Promise.resolve(false);
+    plugin().release().catch(() => {});
+  }
+  load() { /* nothing to reload: removeAttribute already released the player */ }
+  canPlayType() { return ''; }
+
+  setEq(on, gains) { plugin().setEq({ on, gains }).catch(() => {}); }
+
+  _fire(type) { this.dispatchEvent(new Event(type)); }
+
+  _wire() {
+    if (this._wired) return;
+    this._wired = true;
+    const p = plugin();
+    p.addListener('ended', () => { this._time = this._dur || this._time; this._paused = true; this._stopTimer(); this._fire('ended'); });
+    p.addListener('error', () => { this.error = { code: 3, message: 'The player stopped with an error' }; this._fire('error'); });
+    p.addListener('paused', () => { if (!this._paused) { this._paused = true; this._stopTimer(); this._fire('pause'); } });
+  }
+
+  _open(uri) {
+    this._wire();
+    const gen = ++this._gen;
+    this._src = uri;
+    this._time = 0;
+    this._dur = NaN;
+    this.error = null;
+    this.readyState = 0;
+    this.networkState = 2;
+    this._paused = true;
+    this._loading = plugin().open({ uri, volume: this._vol }).then((r) => {
+      if (gen !== this._gen) return false;
+      this._dur = (r.duration || 0) / 1000;
+      this.readyState = 4;
+      this.networkState = 1;
+      this._fire('loadedmetadata');
+      this._fire('durationchange');
+      return true;
+    }).catch((e) => {
+      if (gen !== this._gen) return false;
+      this.error = { code: 4, message: e?.message || String(e) };
+      this.networkState = 3;
+      this._fire('error');
+      return false;
+    });
+  }
+
+  async play() {
+    const gen = this._gen;
+    if (!(await this._loading)) throw Object.assign(new Error(this.error?.message || 'Could not load the song'), { name: gen === this._gen ? 'NotSupportedError' : 'AbortError' });
+    await plugin().play();
+    if (gen !== this._gen) return;
+    this._paused = false;
+    this._fire('play');
+    this._fire('playing');
+    this._startTimer();
+  }
+
+  pause() {
+    if (this._paused) return;
+    this._paused = true;
+    this._stopTimer();
+    plugin().pause().catch(() => {});
+    this._fire('pause');
+  }
+
+  _startTimer() {
+    this._stopTimer();
+    const gen = this._gen;
+    this._timer = setInterval(async () => {
+      try {
+        const s = await plugin().status();
+        if (gen !== this._gen || this._paused) return;
+        this._time = (s.position || 0) / 1000;
+        if (s.duration) this._dur = s.duration / 1000;
+        this._fire('timeupdate');
+      } catch { /* the next tick will try again */ }
+    }, 500);
+  }
+
+  _stopTimer() { clearInterval(this._timer); this._timer = 0; }
+}
