@@ -1,5 +1,6 @@
 // Playback engine: queue, shuffle/repeat, error recovery, equalizer, sleep timer, system media controls.
 import * as db from './db.js';
+import { deviceUrl, resetServer } from './device.js';
 import { shuffled, clampMinutes, fadeFactor } from './util.js';
 
 export const BANDS = [60, 230, 910, 3600, 14000];
@@ -13,7 +14,7 @@ export class Player extends EventTarget {
     this.shuffle = false;
     this.repeat = 'off';
     this.queuedEnd = 0; // end of the songs added with Add to queue
-    this.blobFallback = new Set(); // device songs that streamed badly and are played from memory instead
+    this.legacy = new Set(); // device songs that failed through the app's own server and use the older route
     this.log = [];
     this.volume = 1;
     this.gains = BANDS.map(() => 0);
@@ -30,6 +31,15 @@ export class Player extends EventTarget {
     for (const el of [this.localEl, this.remoteEl]) this.#wire(el);
     this.el = this.localEl;
     this.#mediaSession();
+    // Watchdog: a song that claims to play but whose clock has stopped is restarted where it froze.
+    let last = -1, still = 0;
+    setInterval(() => {
+      const el = this.el;
+      if (!this.current || !this.wantPlay || el.paused || el.ended || !el.src) { still = 0; last = -1; return; }
+      if (el.currentTime === last) {
+        if (++still >= (this.current.type === 'local' ? 3 : 6)) { still = 0; this.#fail({ message: 'playback froze' }); }
+      } else { still = 0; last = el.currentTime; }
+    }, 4000);
     window.addEventListener('online', () => { if (this.wantPlay && this.current?.type !== 'local') this.load(this.time); });
   }
 
@@ -126,16 +136,8 @@ export class Player extends EventTarget {
     try {
       let src = track.url;
       if (track.src) {
-        src = track.src; // found on the device: played in place
-        if (this.blobFallback.has(track.id)) {
-          // Streaming this file failed twice, so read the whole file first and play it from memory.
-          const reply = await fetch(track.src);
-          if (!reply.ok) throw new Error(`Could not read the file (${reply.status})`);
-          const blob = await reply.blob();
-          if (token !== this.token) return;
-          this.objectUrl = URL.createObjectURL(blob);
-          src = this.objectUrl;
-        }
+        src = await deviceUrl(track, this.legacy.has(track.id)); // found on the device: played in place
+        if (token !== this.token) return;
       } else if (track.type === 'local') {
         const blob = await db.getBlob(track.id);
         if (token !== this.token) return;
@@ -236,7 +238,7 @@ export class Player extends EventTarget {
 
   #record(track, reason) {
     const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
-    this.log.unshift({ at: Date.now(), title: track.title, kind, reason, blob: this.blobFallback.has(track.id) });
+    this.log.unshift({ at: Date.now(), title: track.title, kind, reason, blob: this.legacy.has(track.id) });
     this.log.length = Math.min(this.log.length, 30);
     db.set('playlog', this.log).catch(() => {});
   }
@@ -256,7 +258,7 @@ export class Player extends EventTarget {
       this.retries++;
       // A damaged spot in the file is stepped over; a file that streams badly is read in full on the last try.
       const at = this.time + (e?.code === 3 ? this.retries * 2 : 0);
-      if (track.src && this.retries === 2) this.blobFallback.add(track.id);
+      if (track.src) { if (this.retries === 1) resetServer(); else this.legacy.add(track.id); }
       this.emit('message', track.type === 'local' ? `Hiccup, picking up again (${this.retries}/2)` : `Connection problem, retrying (${this.retries}/2)`);
       this.retryTimer = setTimeout(() => this.load(at), 1500 * this.retries);
       return;

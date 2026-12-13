@@ -23,6 +23,24 @@ export function fromAndroid(song, toUrl) {
 }
 
 let plugin;
+let serverBase = '';
+/** Forget the address of the on-phone server so the next song asks for it again. */
+export function resetServer() { serverBase = ''; }
+/**
+ * Where to play a song found on the device from. On Android a private server inside the app answers range
+ * requests properly (long files start at once and can be jumped around). `legacy` uses the older route as a fallback.
+ */
+export async function deviceUrl(track, legacy = false) {
+  if (!android() || !track.uri) return track.src;
+  if (!legacy) {
+    try {
+      native();
+      serverBase ||= (await plugin.server()).base;
+      return serverBase + String(track.uri).split('/').pop();
+    } catch { /* fall through to the older route */ }
+  }
+  return window.Capacitor.convertFileSrc(track.uri);
+}
 const native = () => (plugin ||= window.capacitorExports.registerPlugin('DeviceMusic'));
 async function scanAndroid(ask) {
   native();

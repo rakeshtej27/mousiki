@@ -31,6 +31,20 @@ import com.getcapacitor.annotation.PermissionCallback;
     }
 )
 public class DeviceMusicPlugin extends Plugin {
+    private static MediaServer server;
+
+    /** Address songs are played from. Started on first use and kept for as long as the app runs. */
+    @PluginMethod
+    public synchronized void server(PluginCall call) {
+        try {
+            if (server == null || !server.alive()) server = MediaServer.start(new DeviceSources(getContext()));
+            JSObject result = new JSObject();
+            result.put("base", server.base());
+            call.resolve(result);
+        } catch (Exception e) {
+            call.reject("Could not start the music server", e);
+        }
+    }
 
     private String alias() {
         return Build.VERSION.SDK_INT >= 33 ? "audio" : "storage";

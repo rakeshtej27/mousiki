@@ -45,6 +45,8 @@ if (platform === 'android') {
     '<category android:name="android.intent.category.LAUNCHER" />\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />'));
   edit(manifest, 'READ_MEDIA_AUDIO', (t) => t.replace('</manifest>',
     '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n</manifest>'));
+  // The page plays songs from a server that only answers on this phone (127.0.0.1); that address is plain http.
+  edit(manifest, 'usesCleartextTraffic', (t) => t.replace('<application', '<application\n        android:usesCleartextTraffic="true"'));
   edit(manifest, 'android:banner', (t) => t.replace('<application', '<application\n        android:banner="@drawable/tv_banner"'));
 } else if (platform === 'ios') {
   const appDir = path.join(root, 'ios/App/App');

@@ -178,7 +178,11 @@ function trackList(tracks, menuExtra) {
   const cur = player.current?.id;
   const rows = tracks.map((t, i) => { const li = h('li', { className: t.id === cur ? 'active' : '', 'data-id': t.id },
     h('span', { className: 'swipe-hint', 'aria-hidden': 'true' }, icon('queue'), h('b', {}, 'Play next'), icon('queue')),
-    h('button', { type: 'button', className: 'item', onclick: () => { player.setQueue(tracks, i); if (t.type === 'radio') sources.countRadioClick(t.id); } },
+    h('button', { type: 'button', className: 'item', onclick: () => {
+      // The song already playing opens the player; it is not restarted.
+      if (t.id === player.current?.id) { openNow(); return; }
+      player.setQueue(tracks, i); if (t.type === 'radio') sources.countRadioClick(t.id);
+    } },
       artBox(t.art), metaBox(t.title, t.artist || 'Unknown artist'), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
     iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, menuExtra?.(t) || [])));
     rowSwipe(li, t);
@@ -551,7 +555,7 @@ const EQ_PRESETS = {
 function playbackLog() {
   const rows = player.log;
   if (!rows.length) return h('p', { className: 'muted' }, 'Nothing has gone wrong. If a song ever skips, the reason shows up here.');
-  const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind}${r.blob ? ' (read in full)' : ''} | ${r.reason}`).join('\n');
+  const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind}${r.blob ? ' (older route)' : ''} | ${r.reason}`).join('\n');
   return h('div', {}, h('p', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, text),
     h('div', { className: 'row-actions' },
       button('Copy', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${text}`); toast('Copied'); } catch { toast('Could not copy'); } }, 'primary'),
