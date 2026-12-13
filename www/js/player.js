@@ -78,7 +78,15 @@ export class Player extends EventTarget {
 
   #state() {
     this.emit('state');
-    this.#session('setPlaybackState', { playbackState: this.current ? (this.playing ? 'playing' : 'paused') : 'none' });
+    // The notification service on Android is started and stopped by these updates. Several in a moment (play, playing,
+    // a pause between two songs) start it twice at once and crash the app, so only the settled state is sent, once.
+    clearTimeout(this.sessionTimer);
+    this.sessionTimer = setTimeout(() => {
+      const next = this.current ? (this.playing ? 'playing' : 'paused') : 'none';
+      if (next === this.sentState) return;
+      this.sentState = next;
+      this.#session('setPlaybackState', { playbackState: next });
+    }, 300);
   }
 
   setQueue(tracks, start = 0, { play = true } = {}) {
