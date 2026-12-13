@@ -548,6 +548,16 @@ const EQ_PRESETS = {
   'Spoken word': [-4, -1, 4, 4, -2], 'Late night': [-4, -1, 2, 3, -3],
 };
 
+function playbackLog() {
+  const rows = player.log;
+  if (!rows.length) return h('p', { className: 'muted' }, 'Nothing has gone wrong. If a song ever skips, the reason shows up here.');
+  const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind}${r.blob ? ' (read in full)' : ''} | ${r.reason}`).join('\n');
+  return h('div', {}, h('p', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, text),
+    h('div', { className: 'row-actions' },
+      button('Copy', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${text}`); toast('Copied'); } catch { toast('Could not copy'); } }, 'primary'),
+      button('Clear', async () => { player.log.length = 0; await db.set('playlog', []); render(); })));
+}
+
 function settingsView() {
   const eqRows = BANDS.map((f, i) => {
     const out = h('span', {}, `${player.gains[i]} dB`);
@@ -585,6 +595,7 @@ function settingsView() {
     section('Privacy', h('label', { className: 'switch' }, 'Look up lyrics and covers online', h('input', { type: 'checkbox', checked: state.online,
       onchange: (e) => { state.online = e.target.checked; db.set('online', state.online); } })),
       h('p', { className: 'muted' }, 'Sends song title and artist to LRCLIB and Apple.')),
+    section('Playback log', playbackLog()),
     section('About', h('p', { className: 'muted' }, `mousikí ${VERSION}. Radio: Radio Browser. Free music: Internet Archive. Lyrics: LRCLIB.`),
       h('p', { className: 'muted' }, 'Keys: Space play/pause · arrows move · Ctrl+←/→ skip · / search · Esc back')))];
 }
@@ -870,6 +881,7 @@ async function init() {
     [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort] = await Promise.all(
       [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title')]);
     state.hiddenRadio = await db.get('hiddenRadio', []);
+    player.log = await db.get('playlog', []);
     if (canScan()) mergeDevice(await db.get('deviceTracks', [])); // last scan, shown at once
     await player.restore(state.library);
   } catch (e) {

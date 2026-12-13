@@ -62,7 +62,15 @@ jobs:
           if [ -n "$KEYSTORE" ]; then mkdir -p ~/.android && echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore; fi
       - run: npm ci
       - run: npm run android:setup
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      # Maven Central sometimes answers 429 (too many requests) to shared build machines, so try again a few times.
+      - run: |
+          cd android && chmod +x gradlew
+          for attempt in 1 2 3 4; do
+            ./gradlew assembleDebug --no-daemon && exit 0
+            echo "Build attempt $attempt failed, waiting before trying again"
+            sleep $((attempt * 45))
+          done
+          exit 1
       - run: mkdir out && cp android/app/build/outputs/apk/debug/app-debug.apk out/mousiki-android-and-tv.apk
       - uses: actions/upload-artifact@v7
         with: { name: android, path: out/*.apk, if-no-files-found: error }

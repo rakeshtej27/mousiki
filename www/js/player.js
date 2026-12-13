@@ -13,6 +13,8 @@ export class Player extends EventTarget {
     this.shuffle = false;
     this.repeat = 'off';
     this.queuedEnd = 0; // end of the songs added with Add to queue
+    this.blobFallback = new Set(); // device songs that streamed badly and are played from memory instead
+    this.log = [];
     this.volume = 1;
     this.gains = BANDS.map(() => 0);
     this.eqOn = false;
@@ -52,7 +54,7 @@ export class Player extends EventTarget {
     });
     on('durationchange', () => { this.emit('time'); this.#positionState(); });
     on('ended', () => this.#ended());
-    on('error', () => this.#fail());
+    on('error', () => this.#fail(this.el.error));
     on('waiting', () => {
       this.emit('buffering');
       clearTimeout(this.stall);
@@ -123,8 +125,18 @@ export class Player extends EventTarget {
     this.#metadata();
     try {
       let src = track.url;
-      if (track.src) src = track.src; // found on the device: played in place
-      else if (track.type === 'local') {
+      if (track.src) {
+        src = track.src; // found on the device: played in place
+        if (this.blobFallback.has(track.id)) {
+          // Streaming this file failed twice, so read the whole file first and play it from memory.
+          const reply = await fetch(track.src);
+          if (!reply.ok) throw new Error(`Could not read the file (${reply.status})`);
+          const blob = await reply.blob();
+          if (token !== this.token) return;
+          this.objectUrl = URL.createObjectURL(blob);
+          src = this.objectUrl;
+        }
+      } else if (track.type === 'local') {
         const blob = await db.getBlob(track.id);
         if (token !== this.token) return;
         if (!blob) throw new Error('File is missing from storage');
@@ -212,25 +224,46 @@ export class Player extends EventTarget {
     this.#state();
   }
 
-  #fail() {
+  /** Short plain-words reason for a playback error, kept in the playback log. */
+  #reason(e) {
+    const el = this.el;
+    const at = `${Math.floor(this.time / 60)}:${String(Math.floor(this.time % 60)).padStart(2, '0')}`;
+    const of = this.duration ? ` of ${Math.floor(this.duration / 60)}:${String(Math.floor(this.duration % 60)).padStart(2, '0')}` : '';
+    const names = { 1: 'stopped', 2: 'the file stopped arriving', 3: 'the audio could not be decoded', 4: 'format or source not supported' };
+    const why = names[e?.code] || e?.message || 'unknown error';
+    return `${why} at ${at}${of} (code ${e?.code ?? '-'}, ready ${el.readyState}, network ${el.networkState})`;
+  }
+
+  #record(track, reason) {
+    const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
+    this.log.unshift({ at: Date.now(), title: track.title, kind, reason, blob: this.blobFallback.has(track.id) });
+    this.log.length = Math.min(this.log.length, 30);
+    db.set('playlog', this.log).catch(() => {});
+  }
+
+  #fail(e) {
     clearTimeout(this.stall);
     clearTimeout(this.retryTimer);
     const track = this.current;
     if (!track || !this.wantPlay) return;
+    const reason = this.#reason(e);
+    this.#record(track, reason);
     if (track.type !== 'local' && navigator.onLine === false) {
       this.emit('message', 'You are offline. Playback resumes when the connection returns.');
       return;
     }
-    if (track.type !== 'local' && this.retries < 2) {
+    if (this.retries < 2) {
       this.retries++;
-      const at = this.time;
-      this.emit('message', `Connection problem, retrying (${this.retries}/2)`);
+      // A damaged spot in the file is stepped over; a file that streams badly is read in full on the last try.
+      const at = this.time + (e?.code === 3 ? this.retries * 2 : 0);
+      if (track.src && this.retries === 2) this.blobFallback.add(track.id);
+      this.emit('message', track.type === 'local' ? `Hiccup, picking up again (${this.retries}/2)` : `Connection problem, retrying (${this.retries}/2)`);
       this.retryTimer = setTimeout(() => this.load(at), 1500 * this.retries);
       return;
     }
     this.retries = 0;
     this.failures++;
-    this.emit('message', `Could not play “${track.title}”`);
+    this.emit('message', `Could not play “${track.title}”: ${reason}`);
     // Skip broken items, but never loop forever over a queue where everything fails.
     if (track.type !== 'radio' && this.failures < Math.min(this.order.length, 5)) return this.next();
     this.wantPlay = false;
