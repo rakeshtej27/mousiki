@@ -5,7 +5,7 @@ import { readTags } from './tags.js';
 import { formatTime, formatMinutes, clampMinutes, nameFromFile } from './util.js';
 import { initKeys } from './nav.js';
 import { initScreen } from './screen.js';
-import { canScan, scanDevice, deviceArt } from './device.js';
+import { canScan, scanDevice, deviceArt, getRoute, setRoute, selfTest } from './device.js';
 import { VERSION } from './version.js';
 import { initSwipe, setSwipeMode, swipeMode } from './swipe.js';
 import { THEMES, look, applyLook, useImage, systemWallpaper } from './theme.js';
@@ -552,10 +552,32 @@ const EQ_PRESETS = {
   'Spoken word': [-4, -1, 4, 4, -2], 'Late night': [-4, -1, 2, 3, -3],
 };
 
+const android = () => window.Capacitor?.getPlatform?.() === 'android';
+let testText = '';
+function playbackTools() {
+  const route = getRoute();
+  const out = h('pre', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, testText);
+  return h('div', {},
+    h('div', { className: 'row-actions', role: 'group', 'aria-label': 'How songs on this phone are played' },
+      [['auto', 'Automatic'], ['server', 'App server'], ['old', 'Older route']].map(([mode, label]) =>
+        h('button', { type: 'button', className: 'chip', 'aria-pressed': String(route === mode), onclick: () => { setRoute(mode); render(); } }, label))),
+    h('p', { className: 'muted' }, 'If songs stutter, skip or freeze, try another route. Automatic uses the app server and switches if it fails.'),
+    h('div', { className: 'row-actions' },
+      button('Test playback', async (e) => {
+        const self = e.currentTarget;
+        const song = state.library.find((t) => t.device);
+        if (!song) { toast('No song from this phone to test'); return; }
+        self.disabled = true; testText = '';
+        try { await selfTest(song, (line) => { testText += line + '\n'; out.textContent = testText; }); } finally { self.disabled = false; }
+      }),
+      button('Copy result', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${testText}`); toast('Copied'); } catch { toast('Could not copy'); } })),
+    out);
+}
+
 function playbackLog() {
   const rows = player.log;
   if (!rows.length) return h('p', { className: 'muted' }, 'Nothing has gone wrong. If a song ever skips, the reason shows up here.');
-  const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind}${r.blob ? ' (older route)' : ''} | ${r.reason}`).join('\n');
+  const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind} | ${r.reason}`).join('\n');
   return h('div', {}, h('p', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, text),
     h('div', { className: 'row-actions' },
       button('Copy', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${text}`); toast('Copied'); } catch { toast('Could not copy'); } }, 'primary'),
@@ -599,6 +621,7 @@ function settingsView() {
     section('Privacy', h('label', { className: 'switch' }, 'Look up lyrics and covers online', h('input', { type: 'checkbox', checked: state.online,
       onchange: (e) => { state.online = e.target.checked; db.set('online', state.online); } })),
       h('p', { className: 'muted' }, 'Sends song title and artist to LRCLIB and Apple.')),
+    android() ? section('Playback', playbackTools()) : null,
     section('Playback log', playbackLog()),
     section('About', h('p', { className: 'muted' }, `mousikí ${VERSION}. Radio: Radio Browser. Free music: Internet Archive. Lyrics: LRCLIB.`),
       h('p', { className: 'muted' }, 'Keys: Space play/pause · arrows move · Ctrl+←/→ skip · / search · Esc back')))];

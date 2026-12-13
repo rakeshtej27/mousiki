@@ -1,6 +1,7 @@
 // Playback engine: queue, shuffle/repeat, error recovery, equalizer, sleep timer, system media controls.
 import * as db from './db.js';
-import { deviceUrl, resetServer } from './device.js';
+import { deviceUrl, resetServer, markServerFailed, getRoute } from './device.js';
+import * as device from './device.js';
 import { shuffled, clampMinutes, fadeFactor } from './util.js';
 
 export const BANDS = [60, 230, 910, 3600, 14000];
@@ -64,7 +65,8 @@ export class Player extends EventTarget {
     });
     on('durationchange', () => { this.emit('time'); this.#positionState(); });
     on('ended', () => this.#ended());
-    on('error', () => this.#fail(this.el.error));
+    // Only a real failure counts: unloading the previous song can raise an error event with nothing wrong.
+    on('error', () => { if (this.el.error && this.el.getAttribute('src')) this.#fail(this.el.error); });
     on('waiting', () => {
       this.emit('buffering');
       clearTimeout(this.stall);
@@ -238,7 +240,7 @@ export class Player extends EventTarget {
 
   #record(track, reason) {
     const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
-    this.log.unshift({ at: Date.now(), title: track.title, kind, reason, blob: this.legacy.has(track.id) });
+    this.log.unshift({ at: Date.now(), title: track.title, kind: track.src ? `${kind} via ${device.lastRoute || '?'} route` : kind, reason });
     this.log.length = Math.min(this.log.length, 30);
     db.set('playlog', this.log).catch(() => {});
   }
@@ -258,9 +260,12 @@ export class Player extends EventTarget {
       this.retries++;
       // A damaged spot in the file is stepped over; a file that streams badly is read in full on the last try.
       const at = this.time + (e?.code === 3 ? this.retries * 2 : 0);
-      if (track.src) { if (this.retries === 1) resetServer(); else this.legacy.add(track.id); }
+      if (track.src) {
+        if (getRoute() === 'auto') { markServerFailed(); this.legacy.add(track.id); } // switch routes at once, not after a wait
+        else if (this.retries === 1) resetServer();
+      }
       this.emit('message', track.type === 'local' ? `Hiccup, picking up again (${this.retries}/2)` : `Connection problem, retrying (${this.retries}/2)`);
-      this.retryTimer = setTimeout(() => this.load(at), 1500 * this.retries);
+      this.retryTimer = setTimeout(() => this.load(at), (track.type === 'local' ? 250 : 1500) * this.retries);
       return;
     }
     this.retries = 0;
