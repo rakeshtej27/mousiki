@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(DeviceMusicPlugin.class);
         registerPlugin(ScreenPlugin.class);
         super.onCreate(savedInstanceState);
+        getBridge().setWebViewClient(new MediaWebViewClient(getBridge()));
         drawBehindSystemBars();
     }
 

@@ -70,7 +70,7 @@ export async function searchArchive(query) {
 }
 
 export function archiveTracksFrom(item, data) {
-  const files = (data.files || []).filter((f) => /\.(mp3|ogg|m4a)$/i.test(f.name));
+  const files = (data.files || []).filter((f) => /\.(mp3|ogg|m4a)$/i.test(f.name) && f.private !== 'true' && f.private !== true); // restricted files cannot be played
   const mp3 = files.filter((f) => /\.mp3$/i.test(f.name));
   return (mp3.length ? mp3 : files).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).map((f) => ({
     id: `ia:${item.identifier}/${f.name}`,
