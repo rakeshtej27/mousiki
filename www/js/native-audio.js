@@ -54,6 +54,11 @@ export class NativeAudio extends EventTarget {
   canPlayType() { return ''; }
 
   setEq(on, gains) { plugin().setEq({ on, gains }).catch(() => {}); }
+  /** The songs Android's player moves on to by itself (the page may be asleep with the screen off). */
+  setUpcoming(after, uris) { plugin().setUpcoming({ after, uris }).catch(() => {}); }
+  setLoop(on) { plugin().setLoop({ on }).catch(() => {}); }
+  /** Sleep timer kept in the native player: at = time in ms since 1970 (0 for none). */
+  setSleep(at, afterTrack = false) { plugin().sleep({ at, afterTrack }).catch(() => {}); }
 
   _fire(type) { this.dispatchEvent(new Event(type)); }
 
@@ -63,6 +68,24 @@ export class NativeAudio extends EventTarget {
     const p = plugin();
     p.addListener('ended', () => { this._time = this._dur || this._time; this._paused = true; this._stopTimer(); this._fire('ended'); });
     p.addListener('error', () => { this.error = { code: 3, message: 'The player stopped with an error' }; this._fire('error'); });
+    p.addListener('advanced', (e) => {
+      // Android's player moved on to the next song without the page.
+      this._gen++;
+      this._src = e.uri;
+      this._dur = (e.duration || 0) / 1000;
+      this._time = 0;
+      this._paused = false;
+      this.error = null;
+      this.readyState = 4;
+      this._startTimer();
+      this.dispatchEvent(new CustomEvent('advanced', { detail: { uri: e.uri, duration: this._dur } }));
+    });
+    p.addListener('sleepstop', () => {
+      this._paused = true;
+      this._stopTimer();
+      this._fire('pause');
+      this._fire('sleepstop');
+    });
     p.addListener('paused', () => { if (!this._paused) { this._paused = true; this._stopTimer(); this._fire('pause'); } });
   }
 

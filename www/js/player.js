@@ -32,13 +32,21 @@ export class Player extends EventTarget {
     this.nativeEl = new NativeAudio(); // songs on an Android phone: played by Android's own player
     this.route = '';
     for (const el of [this.localEl, this.remoteEl, this.nativeEl]) this.#wire(el);
+    this.nativeEl.addEventListener('advanced', (e) => this.#advanced(e.detail));
+    this.nativeEl.addEventListener('sleepstop', () => {
+      this.wantPlay = false;
+      this.setSleep(0);
+      this.#state();
+      this.emit('message', 'Sleep timer stopped the music');
+    });
     this.el = this.localEl;
     this.#mediaSession();
     // Watchdog: a song that claims to play but whose clock has stopped is restarted where it froze.
     let last = -1, still = 0;
     setInterval(() => {
       const el = this.el;
-      if (!this.current || !this.wantPlay || el.paused || el.ended || !el.src) { still = 0; last = -1; return; }
+      // Android's player cannot freeze like the web view's, and with the screen off the page's own timers are slowed down.
+      if (!this.current || !this.wantPlay || el.paused || el.ended || !el.src || el === this.nativeEl || document.hidden) { still = 0; last = -1; return; }
       if (el.currentTime === last) {
         if (++still >= (this.current.type === 'local' ? 3 : 6)) { still = 0; this.#fail({ message: 'playback froze' }); }
       } else { still = 0; last = el.currentTime; }
@@ -90,6 +98,7 @@ export class Player extends EventTarget {
   }
 
   setQueue(tracks, start = 0, { play = true } = {}) {
+    this.why = 'chosen from a list';
     this.queue = tracks.slice();
     this.order = this.shuffle ? shuffled(tracks.length, start) : [...tracks.keys()];
     this.pos = this.shuffle ? 0 : start;
@@ -136,6 +145,8 @@ export class Player extends EventTarget {
 
   async load(startAt = 0) {
     const track = this.current;
+    if (track && startAt === 0) this.#started(track, this.why || 'resumed');
+    this.why = '';
     const token = ++this.token; // fast skipping: only the newest load may take effect
     clearTimeout(this.stall);
     clearTimeout(this.retryTimer);
@@ -144,6 +155,7 @@ export class Player extends EventTarget {
     this.route = track.src ? pickRoute(track, this.legacy.has(track.id)) : '';
     this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' ? this.localEl : this.remoteEl;
     this.#volume(this.volume * (this.sleepAt ? fadeFactor(this.sleepLeft) : 1));
+    this.syncKey = '';
     this.emit('track');
     this.#metadata();
     try {
@@ -208,17 +220,76 @@ export class Player extends EventTarget {
   pause() { this.wantPlay = false; clearTimeout(this.stall); clearTimeout(this.retryTimer); this.el.pause(); this.save(); }
   toggle() { return this.playing ? this.pause() : this.play(); }
 
-  next() {
+  next(why = 'next button, swipe or lock screen') {
     if (!this.order.length) return;
+    this.why = why;
     return this.jump((this.pos + 1) % this.order.length);
   }
   /** The button restarts a song that is well under way; a swipe (skip = true) always goes back. */
   prev(skip = false) {
     if (!skip && this.time > 4 && this.duration) { this.seek(0); return; }
     if (!this.order.length) return;
+    this.why = 'previous';
     return this.jump((this.pos - 1 + this.order.length) % this.order.length);
   }
   seek(t) { if (this.duration) this.el.currentTime = Math.max(0, Math.min(t, this.duration - 0.2)); }
+
+  /** Remembers what started each song (and why), so a surprise song can be traced in the playback log. */
+  #started(track, why) {
+    const kind = track.type === 'radio' ? 'radio' : track.src ? 'song on this phone' : track.type;
+    this.log.unshift({ at: Date.now(), title: track.title, kind: `started: ${kind}`, reason: `${why}, item ${this.pos + 1} of ${this.order.length}` });
+    this.log.length = Math.min(this.log.length, 60);
+    db.set('playlog', this.log).catch(() => {});
+  }
+
+  /** Android's player moved on to the next song by itself: bring the page's idea of the queue up to date. */
+  #advanced({ uri }) {
+    if (!this.order.length) return;
+    const at = (p) => this.queue[this.order[p % this.order.length]]?.uri;
+    let pos = (this.pos + 1) % this.order.length;
+    if (at(pos) !== uri) {
+      pos = -1;
+      for (let i = 1; i <= this.order.length; i++) if (at(this.pos + i) === uri) { pos = (this.pos + i) % this.order.length; break; }
+      if (pos < 0) return;
+    }
+    this.token++;
+    this.pos = pos;
+    this.#started(this.current, 'the Android player moved on by itself');
+    this.wantPlay = true;
+    this.retries = 0;
+    this.failures = 0;
+    this.route = 'native';
+    this.el = this.nativeEl;
+    this.syncKey = '';
+    this.emit('track');
+    this.#metadata();
+    this.#state();
+    this.save();
+  }
+
+  /** Tells Android's player which songs follow this one, so it can carry on with the screen off. */
+  #syncNative() {
+    clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      const now = this.current;
+      if (this.el !== this.nativeEl || !now?.uri || !this.nativeEl.getAttribute('src')) return;
+      const uris = [];
+      if (this.repeat !== 'one') {
+        const span = this.order.length + (this.repeat === 'all' ? 1 : 0);
+        for (let i = 1; i < span && uris.length < 10; i++) {
+          const next = this.queue[this.order[(this.pos + i) % this.order.length]];
+          if (!next?.uri || pickRoute(next, this.legacy.has(next.id)) !== 'native') break;
+          uris.push(next.uri);
+        }
+      }
+      const loop = this.repeat === 'one' && !this.sleepAfterTrack;
+      const key = `${now.uri}|${loop}|${uris.join(',')}`;
+      if (key === this.syncKey) return;
+      this.syncKey = key;
+      this.nativeEl.setLoop(loop);
+      this.nativeEl.setUpcoming(now.uri, uris);
+    }, 200);
+  }
 
   #ended() {
     if (this.current?.type === 'radio') return this.#fail();
@@ -229,6 +300,7 @@ export class Player extends EventTarget {
       return;
     }
     if (this.repeat === 'one') { this.el.currentTime = 0; return this.#start(); }
+    this.why = 'the song ended';
     if (this.pos + 1 < this.order.length) return this.jump(this.pos + 1);
     if (this.repeat === 'all') {
       if (this.shuffle) this.order = shuffled(this.queue.length);
@@ -251,7 +323,7 @@ export class Player extends EventTarget {
   #record(track, reason) {
     const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
     this.log.unshift({ at: Date.now(), title: track.title, kind: track.src ? `${kind} via ${this.route} route` : kind, reason });
-    this.log.length = Math.min(this.log.length, 30);
+    this.log.length = Math.min(this.log.length, 60);
     db.set('playlog', this.log).catch(() => {});
   }
 
@@ -283,7 +355,7 @@ export class Player extends EventTarget {
     this.failures++;
     this.emit('message', `Could not play “${track.title}”: ${reason}`);
     // Skip broken items, but never loop forever over a queue where everything fails.
-    if (track.type !== 'radio' && this.failures < Math.min(this.order.length, 5)) return this.next();
+    if (track.type !== 'radio' && this.failures < Math.min(this.order.length, 5)) return this.next('skipped after an error');
     this.wantPlay = false;
     this.stop();
     this.#state();
@@ -310,18 +382,23 @@ export class Player extends EventTarget {
     this.sleepAt = minutes ? Date.now() + minutes * 60000 : 0;
     this.#volume(this.volume);
     if (minutes) this.sleepTimer = setInterval(() => this.#sleepTick(), 1000);
+    this.nativeEl.setSleep(this.sleepAt, false);
     this.emit('sleep');
   }
 
   setSleepAfterTrack() {
     this.setSleep(0);
     this.sleepAfterTrack = true;
+    this.nativeEl.setSleep(0, true);
     this.emit('sleep');
   }
 
   get sleepLeft() { return this.sleepAt ? Math.max(0, this.sleepAt - Date.now()) : 0; }
 
-  #volume(v) { this.localEl.volume = this.remoteEl.volume = this.nativeEl.volume = v; }
+  #volume(v) {
+    this.localEl.volume = this.remoteEl.volume = v;
+    this.nativeEl.volume = this.volume; // the native player fades for the sleep timer itself
+  }
 
   #sleepTick() {
     if (!this.sleepAt) return;
@@ -361,6 +438,7 @@ export class Player extends EventTarget {
   }
 
   save() {
+    this.#syncNative();
     if (!this.ready) return;
     this.savedAt = this.time;
     db.set('player', {

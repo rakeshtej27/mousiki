@@ -44,6 +44,13 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     private float volume = 1f;
     private float duck = 1f;
     private Equalizer equalizer;
+    private final java.util.ArrayDeque<String> upcoming = new java.util.ArrayDeque<>(); // songs to move on to by itself
+    private String currentUri = "";
+    private boolean loop;
+    private float fade = 1f;
+    private long sleepAt;
+    private boolean sleepAfter;
+    private Runnable sleepTick;
     private boolean eqOn;
     private double[] gains = new double[5];
     private AudioFocusRequest focusRequest;
@@ -87,49 +94,151 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
         onMain(call, () -> {
             String uri = call.getString("uri");
             if (uri == null) { call.reject("No song"); return; }
-            releasePlayer();
-            final int mine = ++generation;
             volume = call.getFloat("volume", 1f);
-            final MediaPlayer mp = new MediaPlayer();
-            player = mp;
-            prepared = false;
-            try {
-                mp.setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
-                mp.setWakeMode(getContext(), PowerManager.PARTIAL_WAKE_LOCK);
-                mp.setDataSource(getContext(), Uri.parse(uri));
-            } catch (Exception e) {
-                releasePlayer();
-                call.reject("Could not open the song: " + e.getMessage());
+            upcoming.clear();
+            prepare(uri, call, false);
+        });
+    }
+
+    /**
+     * Loads a song. With a call it is the page's request and the call answers when the song is ready; without one the
+     * player is moving on to the next song by itself (the page may be asleep while the screen is off) and tells the
+     * page afterwards.
+     */
+    private void prepare(final String uri, final PluginCall call, final boolean autoplay) {
+        releasePlayer();
+        final int mine = ++generation;
+        currentUri = uri;
+        final MediaPlayer mp = new MediaPlayer();
+        player = mp;
+        prepared = false;
+        try {
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
+            mp.setWakeMode(getContext(), PowerManager.PARTIAL_WAKE_LOCK);
+            mp.setDataSource(getContext(), Uri.parse(uri));
+        } catch (Exception e) {
+            releasePlayer();
+            failed(call, "Could not open the song: " + e.getMessage());
+            return;
+        }
+        applyVolume();
+        mp.setLooping(loop);
+        mp.setOnPreparedListener(m -> {
+            if (mine != generation) return;
+            prepared = true;
+            attachEqualizer(m);
+            JSObject result = new JSObject();
+            result.put("duration", m.getDuration());
+            if (call != null) call.resolve(result);
+            if (autoplay) {
+                m.start();
+                result.put("uri", uri);
+                notifyListeners("advanced", result);
+            }
+        });
+        mp.setOnCompletionListener(m -> {
+            if (mine != generation) return;
+            if (sleepAfter) { // the sleep timer was set to stop after this song
+                cancelSleep();
+                notifyListeners("sleepstop", new JSObject());
                 return;
             }
-            applyVolume();
-            mp.setOnPreparedListener(m -> {
-                if (mine != generation) return;
-                prepared = true;
-                attachEqualizer(m);
-                JSObject result = new JSObject();
-                result.put("duration", m.getDuration());
-                call.resolve(result);
-            });
-            mp.setOnCompletionListener(m -> {
-                if (mine != generation) return;
-                notifyListeners("ended", new JSObject());
-            });
-            mp.setOnErrorListener((m, what, extra) -> {
-                if (mine != generation) return true;
-                if (!prepared) {
-                    call.reject("Player error " + what + "/" + extra);
-                } else {
-                    JSObject data = new JSObject();
-                    data.put("what", what);
-                    data.put("extra", extra);
-                    notifyListeners("error", data);
-                }
-                return true;
-            });
-            mp.prepareAsync();
+            String next = upcoming.poll();
+            if (next != null) prepare(next, null, true);
+            else notifyListeners("ended", new JSObject());
         });
+        mp.setOnErrorListener((m, what, extra) -> {
+            if (mine != generation) return true;
+            if (!prepared) {
+                failed(call, "Player error " + what + "/" + extra);
+            } else {
+                JSObject data = new JSObject();
+                data.put("what", what);
+                data.put("extra", extra);
+                notifyListeners("error", data);
+            }
+            return true;
+        });
+        mp.prepareAsync();
+    }
+
+    /** A song would not load: answer the page's call, or when moving on alone, try the song after it. */
+    private void failed(PluginCall call, String why) {
+        if (call != null) { call.reject(why); return; }
+        String next = upcoming.poll();
+        if (next != null) prepare(next, null, true);
+        else {
+            JSObject data = new JSObject();
+            data.put("what", -1);
+            data.put("extra", 0);
+            notifyListeners("error", data);
+        }
+    }
+
+    /** The songs to move on to without the page, in order. Only applied if it still follows the song named in "after". */
+    @PluginMethod
+    public void setUpcoming(final PluginCall call) {
+        onMain(call, () -> {
+            boolean accepted = currentUri.equals(call.getString("after"));
+            if (accepted) {
+                upcoming.clear();
+                JSArray list = call.getArray("uris");
+                try {
+                    for (int i = 0; list != null && i < list.length(); i++) upcoming.add(list.getString(i));
+                } catch (Exception ignored) { /* keep what was read */ }
+            }
+            JSObject result = new JSObject();
+            result.put("accepted", accepted);
+            call.resolve(result);
+        });
+    }
+
+    @PluginMethod
+    public void setLoop(final PluginCall call) {
+        onMain(call, () -> {
+            loop = Boolean.TRUE.equals(call.getBoolean("on", false));
+            if (player != null) player.setLooping(loop);
+            call.resolve();
+        });
+    }
+
+    /** Sleep timer kept here, because the page's timers are slowed down with the screen off. at = time in ms since 1970. */
+    @PluginMethod
+    public void sleep(final PluginCall call) {
+        onMain(call, () -> {
+            cancelSleep();
+            sleepAfter = Boolean.TRUE.equals(call.getBoolean("afterTrack", false));
+            double at = call.getDouble("at", 0.0);
+            if (at > 0) {
+                sleepAt = (long) at;
+                sleepTick = new Runnable() {
+                    @Override public void run() {
+                        long left = sleepAt - System.currentTimeMillis();
+                        if (left <= 0) {
+                            pausePlayer();
+                            cancelSleep();
+                            notifyListeners("sleepstop", new JSObject());
+                            return;
+                        }
+                        fade = Math.max(0f, Math.min(1f, left / 30000f));
+                        applyVolume();
+                        main.postDelayed(this, 1000);
+                    }
+                };
+                main.post(sleepTick);
+            }
+            call.resolve();
+        });
+    }
+
+    private void cancelSleep() {
+        if (sleepTick != null) main.removeCallbacks(sleepTick);
+        sleepTick = null;
+        sleepAt = 0;
+        sleepAfter = false;
+        fade = 1f;
+        applyVolume();
     }
 
     @PluginMethod
@@ -215,7 +324,7 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
 
     private void applyVolume() {
         if (player == null) return;
-        float v = Math.max(0f, Math.min(1f, volume * duck));
+        float v = Math.max(0f, Math.min(1f, volume * duck * fade));
         player.setVolume(v, v);
     }
 
