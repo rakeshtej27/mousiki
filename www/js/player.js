@@ -33,6 +33,8 @@ export class Player extends EventTarget {
     this.route = '';
     for (const el of [this.localEl, this.remoteEl, this.nativeEl]) this.#wire(el);
     this.nativeEl.addEventListener('advanced', (e) => this.#advanced(e.detail));
+    // Pause or play pressed on the lock screen, notification or headset is handled by Android's player itself.
+    this.nativeEl.addEventListener('external', (e) => { this.wantPlay = e.detail.playing; this.#state(); this.save(); });
     this.nativeEl.addEventListener('sleepstop', () => {
       this.wantPlay = false;
       this.setSleep(0);
@@ -151,11 +153,14 @@ export class Player extends EventTarget {
     clearTimeout(this.stall);
     clearTimeout(this.retryTimer);
     this.stop();
-    if (!track) return;
+    if (!track) { if (this.nativeOwned) { this.nativeEl.finish(true); this.nativeOwned = false; } return; }
     this.route = track.src ? pickRoute(track, this.legacy.has(track.id)) : '';
     this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' ? this.localEl : this.remoteEl;
     this.#volume(this.volume * (this.sleepAt ? fadeFactor(this.sleepLeft) : 1));
     this.syncKey = '';
+    if (this.route === 'native') this.nativeEl.meta = { title: track.title, artist: track.artist || '' };
+    else if (this.nativeOwned) { this.nativeEl.finish(true); this.nativeOwned = false; }
+    if (this.route === 'native') this.nativeOwned = true;
     this.emit('track');
     this.#metadata();
     try {
@@ -243,18 +248,17 @@ export class Player extends EventTarget {
   }
 
   /** Android's player moved on to the next song by itself: bring the page's idea of the queue up to date. */
-  #advanced({ uri }) {
+  #advanced({ uri, direction = 1, button = false }) {
     if (!this.order.length) return;
-    const at = (p) => this.queue[this.order[p % this.order.length]]?.uri;
-    let pos = (this.pos + 1) % this.order.length;
-    if (at(pos) !== uri) {
-      pos = -1;
-      for (let i = 1; i <= this.order.length; i++) if (at(this.pos + i) === uri) { pos = (this.pos + i) % this.order.length; break; }
-      if (pos < 0) return;
-    }
+    const n = this.order.length;
+    const step = direction < 0 ? -1 : 1;
+    const at = (p) => this.queue[this.order[((p % n) + n) % n]]?.uri;
+    let pos = -1;
+    for (let i = 1; i <= n; i++) if (at(this.pos + step * i) === uri) { pos = (((this.pos + step * i) % n) + n) % n; break; }
+    if (pos < 0) return;
     this.token++;
     this.pos = pos;
-    this.#started(this.current, 'the Android player moved on by itself');
+    this.#started(this.current, button ? `${step < 0 ? 'previous' : 'next'} from the lock screen or notification` : 'the Android player moved on by itself');
     this.wantPlay = true;
     this.retries = 0;
     this.failures = 0;
@@ -273,21 +277,34 @@ export class Player extends EventTarget {
     this.syncTimer = setTimeout(() => {
       const now = this.current;
       if (this.el !== this.nativeEl || !now?.uri || !this.nativeEl.getAttribute('src')) return;
-      const uris = [];
+      const n = this.order.length;
+      const item = (p) => {
+        const t = this.queue[this.order[((p % n) + n) % n]];
+        if (!t?.uri || pickRoute(t, this.legacy.has(t.id)) !== 'native') return null;
+        return { uri: t.uri, title: t.title || '', artist: t.artist || '' };
+      };
+      // What comes after this song (up to 10), and the songs before it, nearest first (up to 5).
+      const next = [];
       if (this.repeat !== 'one') {
-        const span = this.order.length + (this.repeat === 'all' ? 1 : 0);
-        for (let i = 1; i < span && uris.length < 10; i++) {
-          const next = this.queue[this.order[(this.pos + i) % this.order.length]];
-          if (!next?.uri || pickRoute(next, this.legacy.has(next.id)) !== 'native') break;
-          uris.push(next.uri);
+        const span = n + (this.repeat === 'all' ? 1 : 0);
+        for (let i = 1; i < span && next.length < 10; i++) {
+          const it = item(this.pos + i);
+          if (!it) break;
+          next.push(it);
         }
       }
+      const previous = [];
+      for (let i = 1; i < n && previous.length < 5; i++) {
+        const it = item(this.pos - i);
+        if (!it) break;
+        previous.push(it);
+      }
       const loop = this.repeat === 'one' && !this.sleepAfterTrack;
-      const key = `${now.uri}|${loop}|${uris.join(',')}`;
+      const key = `${now.uri}|${loop}|${next.map((x) => x.uri).join(',')}|${previous.map((x) => x.uri).join(',')}`;
       if (key === this.syncKey) return;
       this.syncKey = key;
       this.nativeEl.setLoop(loop);
-      this.nativeEl.setUpcoming(now.uri, uris);
+      this.nativeEl.setWindow(now.uri, next, previous);
     }, 200);
   }
 
@@ -476,6 +493,13 @@ export class Player extends EventTarget {
 
   #session(method, options) {
     const native = this.#native();
+    if (native && this.el === this.nativeEl && this.route === 'native') {
+      // Android's own player keeps the lock screen and notification up to date (the page is asleep with the screen
+      // off), so the plugin that follows the page must stay quiet. It is switched off once.
+      if (!this.sessionQuiet) { this.sessionQuiet = true; this.sentState = 'none'; native.setPlaybackState({ playbackState: 'none' }).catch(() => {}); }
+      return;
+    }
+    this.sessionQuiet = false;
     if (native) { native[method](options).catch(() => {}); return; }
     const ms = navigator.mediaSession;
     if (!ms) return;

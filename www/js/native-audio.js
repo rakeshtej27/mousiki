@@ -19,6 +19,7 @@ export class NativeAudio extends EventTarget {
     this._loading = Promise.resolve(false);
     this._timer = 0;
     this._wired = false;
+    this.meta = null; // { title, artist } for the lock screen, set before src
   }
 
   get paused() { return this._paused; }
@@ -54,8 +55,13 @@ export class NativeAudio extends EventTarget {
   canPlayType() { return ''; }
 
   setEq(on, gains) { plugin().setEq({ on, gains }).catch(() => {}); }
-  /** The songs Android's player moves on to by itself (the page may be asleep with the screen off). */
-  setUpcoming(after, uris) { plugin().setUpcoming({ after, uris }).catch(() => {}); }
+  /**
+   * The songs around the current one ({ uri, title, artist } each; previous nearest first), so Android's player can
+   * go to the next or previous song and show its title by itself while the page is asleep with the screen off.
+   */
+  setWindow(after, next, previous) { plugin().setWindow({ after, next, previous }).catch(() => {}); }
+  /** Removes the lock-screen controls: straight away (now) or after a while. */
+  finish(now = false) { plugin().finish({ now }).catch(() => {}); }
   setLoop(on) { plugin().setLoop({ on }).catch(() => {}); }
   /** Sleep timer kept in the native player: at = time in ms since 1970 (0 for none). */
   setSleep(at, afterTrack = false) { plugin().sleep({ at, afterTrack }).catch(() => {}); }
@@ -69,7 +75,7 @@ export class NativeAudio extends EventTarget {
     p.addListener('ended', () => { this._time = this._dur || this._time; this._paused = true; this._stopTimer(); this._fire('ended'); });
     p.addListener('error', () => { this.error = { code: 3, message: 'The player stopped with an error' }; this._fire('error'); });
     p.addListener('advanced', (e) => {
-      // Android's player moved on to the next song without the page.
+      // Android's player moved on to another song without the page: by itself, or from the lock screen buttons.
       this._gen++;
       this._src = e.uri;
       this._dur = (e.duration || 0) / 1000;
@@ -78,7 +84,7 @@ export class NativeAudio extends EventTarget {
       this.error = null;
       this.readyState = 4;
       this._startTimer();
-      this.dispatchEvent(new CustomEvent('advanced', { detail: { uri: e.uri, duration: this._dur } }));
+      this.dispatchEvent(new CustomEvent('advanced', { detail: { uri: e.uri, duration: this._dur, direction: e.direction || 1, button: !!e.button } }));
     });
     p.addListener('sleepstop', () => {
       this._paused = true;
@@ -86,7 +92,22 @@ export class NativeAudio extends EventTarget {
       this._fire('pause');
       this._fire('sleepstop');
     });
-    p.addListener('paused', () => { if (!this._paused) { this._paused = true; this._stopTimer(); this._fire('pause'); } });
+    // Pause and play pressed on the lock screen, the notification or a headset, or the system taking the audio away.
+    p.addListener('paused', () => {
+      if (this._paused) return;
+      this._paused = true;
+      this._stopTimer();
+      this._fire('pause');
+      this.dispatchEvent(new CustomEvent('external', { detail: { playing: false } }));
+    });
+    p.addListener('resumed', () => {
+      if (!this._paused || !this._src) return;
+      this._paused = false;
+      this._startTimer();
+      this._fire('play');
+      this._fire('playing');
+      this.dispatchEvent(new CustomEvent('external', { detail: { playing: true } }));
+    });
   }
 
   _open(uri) {
@@ -99,7 +120,7 @@ export class NativeAudio extends EventTarget {
     this.readyState = 0;
     this.networkState = 2;
     this._paused = true;
-    this._loading = plugin().open({ uri, volume: this._vol }).then((r) => {
+    this._loading = plugin().open({ uri, volume: this._vol, title: this.meta?.title || '', artist: this.meta?.artist || '' }).then((r) => {
       if (gen !== this._gen) return false;
       this._dur = (r.duration || 0) / 1000;
       this.readyState = 4;
@@ -119,6 +140,7 @@ export class NativeAudio extends EventTarget {
   async play() {
     const gen = this._gen;
     if (!(await this._loading)) throw Object.assign(new Error(this.error?.message || 'Could not load the song'), { name: gen === this._gen ? 'NotSupportedError' : 'AbortError' });
+    if (!NativeAudio.asked) { NativeAudio.asked = true; plugin().askNotifications().catch(() => {}); } // Android 13+: lock-screen controls
     await plugin().play();
     if (gen !== this._gen) return;
     this._paused = false;

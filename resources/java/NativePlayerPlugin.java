@@ -9,14 +9,19 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.media.MediaMetadata;
 import android.media.audiofx.Equalizer;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import org.json.JSONObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -27,8 +32,8 @@ import com.getcapacitor.annotation.PermissionCallback;
 
 /**
  * Plays songs from the phone with Android's own player instead of the web view's. The web view's media stack
- * cannot jump around inside a long file reliably. The lock-screen notification and keeping the app alive come from
- * the media session plugin, which the page keeps informed.
+ * cannot jump around inside a long file reliably. It also owns the queue window, the lock-screen session and the
+ * notification, because the page is put to sleep with the screen off and cannot answer buttons or change the title.
  */
 @CapacitorPlugin(
     name = "NativePlayer",
@@ -44,8 +49,18 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     private float volume = 1f;
     private float duck = 1f;
     private Equalizer equalizer;
-    private final java.util.ArrayDeque<String> upcoming = new java.util.ArrayDeque<>(); // songs to move on to by itself
+    /** A song the player can go to without the page: its address and what to show for it. */
+    private static final class Item {
+        final String uri, title, artist;
+        Item(String uri, String title, String artist) { this.uri = uri; this.title = title == null ? "" : title; this.artist = artist == null ? "" : artist; }
+    }
+    private final java.util.ArrayDeque<Item> upcoming = new java.util.ArrayDeque<>(); // songs after this one
+    private final java.util.ArrayDeque<Item> history = new java.util.ArrayDeque<>();  // songs before it, nearest first
+    private boolean viaButton; // the song change came from the lock screen or notification, not from the song ending
+    private Item current = new Item("", "", "");
     private String currentUri = "";
+    private MediaSession session;
+    private Runnable stopService;
     private boolean loop;
     private float fade = 1f;
     private long sleepAt;
@@ -60,13 +75,22 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     public void load() {
         receiver = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
-                if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                    pausePlayer(); // headphones pulled out
-                    notifyListeners("paused", new JSObject());
+                String what = intent.getAction();
+                if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(what)) {
+                    main.post(() -> { pausePlayer(); notifyListeners("paused", new JSObject()); }); // headphones pulled out
+                } else if (PlaybackService.NEXT.equals(what)) {
+                    main.post(() -> skip(1));
+                } else if (PlaybackService.PREVIOUS.equals(what)) {
+                    main.post(() -> skip(-1));
+                } else if (PlaybackService.TOGGLE.equals(what)) {
+                    main.post(() -> toggle());
                 }
             }
         };
         IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        filter.addAction(PlaybackService.NEXT);
+        filter.addAction(PlaybackService.PREVIOUS);
+        filter.addAction(PlaybackService.TOGGLE);
         Context context = getContext();
         if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         else context.registerReceiver(receiver, filter);
@@ -75,7 +99,7 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     @Override
     protected void handleOnDestroy() {
         try { getContext().unregisterReceiver(receiver); } catch (RuntimeException ignored) { }
-        main.post(() -> { releasePlayer(); abandonFocus(); });
+        main.post(() -> { releasePlayer(); abandonFocus(); endSession(); });
     }
 
     /** Runs on the main thread, where the player must be used, and turns any failure into a rejected call. */
@@ -96,7 +120,9 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
             if (uri == null) { call.reject("No song"); return; }
             volume = call.getFloat("volume", 1f);
             upcoming.clear();
-            prepare(uri, call, false);
+            history.clear();
+            viaButton = false;
+            prepare(new Item(uri, call.getString("title"), call.getString("artist")), call, false, 0);
         });
     }
 
@@ -105,9 +131,11 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
      * player is moving on to the next song by itself (the page may be asleep while the screen is off) and tells the
      * page afterwards.
      */
-    private void prepare(final String uri, final PluginCall call, final boolean autoplay) {
+    private void prepare(final Item item, final PluginCall call, final boolean autoplay, final int direction) {
+        final String uri = item.uri;
         releasePlayer();
         final int mine = ++generation;
+        current = item;
         currentUri = uri;
         final MediaPlayer mp = new MediaPlayer();
         player = mp;
@@ -132,9 +160,15 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
             result.put("duration", m.getDuration());
             if (call != null) call.resolve(result);
             if (autoplay) {
+                requestFocus();
                 m.start();
+                if (!running) startNotification();
                 result.put("uri", uri);
+                result.put("direction", direction);
+                result.put("button", viaButton);
+                viaButton = false;
                 notifyListeners("advanced", result);
+                updateSession();
             }
         });
         mp.setOnCompletionListener(m -> {
@@ -144,9 +178,9 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
                 notifyListeners("sleepstop", new JSObject());
                 return;
             }
-            String next = upcoming.poll();
-            if (next != null) prepare(next, null, true);
-            else notifyListeners("ended", new JSObject());
+            Item next = upcoming.poll();
+            if (next != null) { history.push(current); prepare(next, null, true, 1); }
+            else { notifyListeners("ended", new JSObject()); updateSession(); }
         });
         mp.setOnErrorListener((m, what, extra) -> {
             if (mine != generation) return true;
@@ -166,8 +200,8 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     /** A song would not load: answer the page's call, or when moving on alone, try the song after it. */
     private void failed(PluginCall call, String why) {
         if (call != null) { call.reject(why); return; }
-        String next = upcoming.poll();
-        if (next != null) prepare(next, null, true);
+        Item next = upcoming.poll();
+        if (next != null) prepare(next, null, true, 1);
         else {
             JSObject data = new JSObject();
             data.put("what", -1);
@@ -176,22 +210,68 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
         }
     }
 
-    /** The songs to move on to without the page, in order. Only applied if it still follows the song named in "after". */
+    /**
+     * The songs around the current one, so the player can go to the next or previous song by itself and show their
+     * titles. Only applied if it is still about the song named in "after".
+     */
     @PluginMethod
-    public void setUpcoming(final PluginCall call) {
+    public void setWindow(final PluginCall call) {
         onMain(call, () -> {
             boolean accepted = currentUri.equals(call.getString("after"));
             if (accepted) {
                 upcoming.clear();
-                JSArray list = call.getArray("uris");
+                history.clear();
                 try {
-                    for (int i = 0; list != null && i < list.length(); i++) upcoming.add(list.getString(i));
+                    JSArray next = call.getArray("next");
+                    for (int i = 0; next != null && i < next.length(); i++) upcoming.add(item(next.getJSONObject(i)));
+                    JSArray before = call.getArray("previous");
+                    for (int i = 0; before != null && i < before.length(); i++) history.add(item(before.getJSONObject(i)));
                 } catch (Exception ignored) { /* keep what was read */ }
             }
             JSObject result = new JSObject();
             result.put("accepted", accepted);
             call.resolve(result);
         });
+    }
+
+    private static Item item(JSONObject o) {
+        return new Item(o.optString("uri"), o.optString("title"), o.optString("artist"));
+    }
+
+    /** Go to the next (1) or previous (-1) song, from the lock screen or the notification. */
+    private void skip(int direction) {
+        if (player == null || !prepared) return;
+        if (direction > 0) {
+            Item next = upcoming.poll();
+            if (next == null) return;
+            history.push(current);
+            viaButton = true;
+            prepare(next, null, true, 1);
+        } else {
+            Item before = history.peek();
+            if (before == null || player.getCurrentPosition() > 3000) {
+                player.seekTo(0);
+                updateSession();
+                return;
+            }
+            history.pop();
+            upcoming.addFirst(current);
+            viaButton = true;
+            prepare(before, null, true, -1);
+        }
+    }
+
+    private void toggle() {
+        if (player == null || !prepared) return;
+        if (player.isPlaying()) {
+            pausePlayer();
+            notifyListeners("paused", new JSObject());
+        } else {
+            requestFocus();
+            player.start();
+            notifyListeners("resumed", new JSObject());
+        }
+        updateSession();
     }
 
     @PluginMethod
@@ -247,13 +327,15 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
             if (player == null || !prepared) { call.reject("Nothing is loaded"); return; }
             requestFocus();
             player.start();
+            startNotification();
+            updateSession();
             call.resolve();
         });
     }
 
     @PluginMethod
     public void pause(final PluginCall call) {
-        onMain(call, () -> { pausePlayer(); call.resolve(); });
+        onMain(call, () -> { pausePlayer(); updateSession(); call.resolve(); });
     }
 
     @PluginMethod
@@ -263,6 +345,7 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
                 int ms = call.getInt("ms", 0);
                 if (Build.VERSION.SDK_INT >= 26) player.seekTo(ms, MediaPlayer.SEEK_CLOSEST);
                 else player.seekTo(ms);
+                updateSession();
             }
             call.resolve();
         });
@@ -288,6 +371,17 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     @PluginMethod
     public void release(final PluginCall call) {
         onMain(call, () -> { releasePlayer(); call.resolve(); });
+    }
+
+    /** The queue is over or playback was stopped for good: remove the notification after a short while. */
+    @PluginMethod
+    public void finish(final PluginCall call) {
+        onMain(call, () -> {
+            releasePlayer();
+            if (Boolean.TRUE.equals(call.getBoolean("now", false))) endSession();
+            else { updateSession(); scheduleStop(); }
+            call.resolve();
+        });
     }
 
     /** The equalizer: five gains in dB for 60, 230, 910, 3600 and 14000 Hz. */
@@ -316,6 +410,80 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     @PermissionCallback
     private void notificationsDone(PluginCall call) {
         call.resolve();
+    }
+
+    private void ensureSession() {
+        if (session != null) return;
+        session = new MediaSession(getContext(), "mousiki");
+        session.setCallback(new MediaSession.Callback() {
+            @Override public void onPlay() { toggleTo(true); }
+            @Override public void onPause() { toggleTo(false); }
+            @Override public void onSkipToNext() { skip(1); }
+            @Override public void onSkipToPrevious() { skip(-1); }
+            @Override public void onSeekTo(long pos) {
+                if (player != null && prepared) { player.seekTo((int) pos); updateSession(); }
+            }
+        }, main);
+        session.setActive(true);
+        PlaybackService.session = session;
+    }
+
+    private void toggleTo(boolean play) {
+        if (player == null || !prepared || player.isPlaying() == play) return;
+        toggle();
+    }
+
+    /** Keeps the lock screen and notification in step with what is playing, without the page. */
+    private void updateSession() {
+        ensureSession();
+        boolean ready = player != null && prepared;
+        boolean playing = ready && player.isPlaying();
+        PlaybackService.title = current.title;
+        PlaybackService.artist = current.artist;
+        PlaybackService.playing = playing;
+        session.setMetadata(new MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, current.title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, current.artist)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, ready ? player.getDuration() : 0)
+            .build());
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+            | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO;
+        session.setPlaybackState(new PlaybackState.Builder()
+            .setActions(actions)
+            .setState(!ready ? PlaybackState.STATE_NONE : playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                ready ? player.getCurrentPosition() : 0, playing ? 1f : 0f)
+            .build());
+        if (running) PlaybackService.refresh(getContext());
+        if (playing) cancelStop(); else if (ready) scheduleStop();
+    }
+
+    private boolean running;
+
+    private void startNotification() {
+        ensureSession();
+        cancelStop();
+        try {
+            ContextCompat.startForegroundService(getContext(), new Intent(getContext(), PlaybackService.class));
+            running = true;
+        } catch (RuntimeException ignored) { /* playback still works while the app is open */ }
+    }
+
+    private void scheduleStop() {
+        cancelStop();
+        stopService = () -> endSession();
+        main.postDelayed(stopService, 10 * 60 * 1000); // a long pause: let the notification go
+    }
+
+    private void cancelStop() {
+        if (stopService != null) main.removeCallbacks(stopService);
+        stopService = null;
+    }
+
+    private void endSession() {
+        cancelStop();
+        running = false;
+        try { getContext().stopService(new Intent(getContext(), PlaybackService.class)); } catch (RuntimeException ignored) { }
+        if (session != null) { session.setActive(false); session.release(); session = null; PlaybackService.session = null; }
     }
 
     private void pausePlayer() {

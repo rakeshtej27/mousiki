@@ -45,9 +45,11 @@ if (platform === 'android') {
     '<category android:name="android.intent.category.LAUNCHER" />\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />'));
   edit(manifest, 'READ_MEDIA_AUDIO', (t) => t.replace('</manifest>',
     '    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n</manifest>'));
-  // The native player keeps the CPU awake while a song plays and shows a notification permission prompt on Android 13+.
+  // The native player keeps the CPU awake, runs a foreground service for the now-playing notification and asks to show it.
   edit(manifest, 'android.permission.WAKE_LOCK', (t) => t.replace('</manifest>',
-    '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n</manifest>'));
+    '    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n</manifest>'));
+  edit(manifest, 'app.mousiki.player.PlaybackService', (t) => t.replace('</application>',
+    '    <service android:name="app.mousiki.player.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />\n    </application>'));
   edit(manifest, 'android:banner', (t) => t.replace('<application', '<application\n        android:banner="@drawable/tv_banner"'));
 } else if (platform === 'ios') {
   const appDir = path.join(root, 'ios/App/App');
