@@ -244,7 +244,6 @@ export class Player extends EventTarget {
     const kind = track.type === 'radio' ? 'radio' : track.src ? 'song on this phone' : track.type;
     this.log.unshift({ at: Date.now(), title: track.title, kind: `started: ${kind}`, reason: `${why}, item ${this.pos + 1} of ${this.order.length}` });
     this.log.length = Math.min(this.log.length, 60);
-    db.set('playlog', this.log).catch(() => {});
   }
 
   /** Android's player moved on to the next song by itself: bring the page's idea of the queue up to date. */
@@ -341,7 +340,6 @@ export class Player extends EventTarget {
     const kind = track.src ? 'device file' : track.type === 'local' ? 'imported file' : track.type;
     this.log.unshift({ at: Date.now(), title: track.title, kind: track.src ? `${kind} via ${this.route} route` : kind, reason });
     this.log.length = Math.min(this.log.length, 60);
-    db.set('playlog', this.log).catch(() => {});
   }
 
   #fail(e) {

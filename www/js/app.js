@@ -1,4 +1,5 @@
 import * as db from './db.js';
+import { COUNTRIES } from './countries.js';
 import * as sources from './sources.js';
 import { Player, BANDS } from './player.js';
 import { readTags } from './tags.js';
@@ -14,7 +15,7 @@ const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
 const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
-  playlist: null, hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
+  playlist: null, plView: 'list', hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
 function h(tag, props = {}, ...children) {
@@ -35,6 +36,7 @@ const PATHS = {
   shuffle: 'M3 7h3c5 0 7 10 12 10h3M3 17h3c2 0 3.500-1.500 4.500-3M14 9c1-1.200 2.500-2 4-2h3M18 4l3 3-3 3M18 14l3 3-3 3', repeat: 'M5 11V9a3 3 0 0 1 3-3h11M16 3l3 3-3 3M19 13v2a3 3 0 0 1-3 3H5M8 21l-3-3 3-3',
   more: 'M5 12h.01M12 12h.01M19 12h.01', down: 'M6 9l6 6 6-6', back: 'M15 6l-6 6 6 6', plus: 'M12 5v14M5 12h14', note: 'M9 18V5l11-2v13M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM20 16a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
   lyrics: 'M4 6h16M4 12h11M4 18h13', queue: 'M4 6h12M4 12h12M4 18h7M18 14v7M14.500 17.500h7', volume: 'M5 9v6h3l5 4V5L8 9zM17 9a4 4 0 0 1 0 6', moon: 'M20 14.500A8 8 0 0 1 9.500 4a8 8 0 1 0 10.500 10.500z',
+  rows: 'M9 6h11M9 12h11M9 18h11M4.500 6h.01M4.500 12h.01M4.500 18h.01', tiles: 'M4 4h6.500v6.500H4zM13.500 4H20v6.500h-6.500zM4 13.500h6.500V20H4zM13.500 13.500H20V20h-6.500z',
 };
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
@@ -84,7 +86,7 @@ function sheet(title, ...content) {
 function ask(title, placeholder, done, type = 'text') {
   const input = h('input', { className: 'field', placeholder, type, 'aria-label': title, maxLength: 500 });
   const submit = () => { const v = input.value.trim(); if (v) { dialog.close(); done(v); } };
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(); } }); // no keypress left over for the button focus returns to
   sheet(title, input, button('Save', submit, 'primary'));
   input.focus();
 }
@@ -376,7 +378,8 @@ function radioView() {
   if (r.rows === null) queueMicrotask(loadRadio);
   const region = (() => { try { return new Intl.Locale(navigator.language).maximize().region; } catch { return ''; } })();
   const names = new Intl.DisplayNames(['en'], { type: 'region' });
-  const countries = [...new Set([region, 'IN', 'US', 'GB', 'GR', 'DE', 'FR', 'BR', 'JP', 'AU', 'CA', 'ES'].filter(Boolean))];
+  const known = COUNTRIES.filter((c) => { try { return names.of(c) !== c; } catch { return false; } });
+  const countries = [...new Set([region, ...known.sort((a, b) => names.of(a).localeCompare(names.of(b)))].filter(Boolean))];
   const input = h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Station name', 'aria-label': 'Search stations', value: r.name,
     oninput: (e) => searchRadioSoon(e.target.value),
     oncompositionstart: () => { composing = true; clearTimeout(radioTimer); },
@@ -458,20 +461,45 @@ function playlistView(p) {
     })]) : empty('This playlist is empty', 'Open the ⋯ menu on any song and choose Add to playlist.')];
 }
 
+const songs = (n) => `${n} ${n === 1 ? 'song' : 'songs'}`;
+const playPlaylist = (p) => { const t = p.tracks.map(resolve).filter(Boolean); t.length ? player.setQueue(t) : toast('This playlist is empty'); };
+const openPlaylist = (p) => { state.playlist = p.id; render(); view.scrollTop = 0; };
+/** The first song of the playlist that has cover art stands in as its cover. */
+const coverOf = (p) => p.tracks.map(resolve).find((t) => t?.art)?.art || '';
+
+function playlistRows(grid) {
+  if (grid) {
+    return h('div', { className: 'grid playlists' }, state.playlists.map((p) => h('div', { className: 'card pl' },
+      h('button', { type: 'button', className: 'open', 'aria-label': `Open ${p.name}`, onclick: () => openPlaylist(p) }, artBox(coverOf(p)), metaBox(p.name, songs(p.tracks.length))),
+      iconBtn('play', `Play ${p.name}`, () => playPlaylist(p), 'play'))));
+  }
+  return h('ul', { className: 'list playlists' }, state.playlists.map((p) => h('li', {},
+    h('button', { type: 'button', className: 'item', 'aria-label': `Open ${p.name}`, onclick: () => openPlaylist(p) },
+      artBox(coverOf(p)), metaBox(p.name, songs(p.tracks.length)), icon('back')),
+    iconBtn('play', `Play ${p.name}`, () => playPlaylist(p)))));
+}
+
+function viewSwitch() {
+  const pick = (mode, label) => h('button', { type: 'button', className: 'icon', 'aria-label': label, title: label, 'aria-pressed': String(state.plView === mode),
+    onclick: () => { if (state.plView === mode) return; state.plView = mode; db.set('plView', mode).catch(() => {}); render(); } }, icon(mode === 'grid' ? 'tiles' : 'rows'));
+  return h('div', { className: 'seg', role: 'group', 'aria-label': 'Show playlists as' }, pick('list', 'List'), pick('grid', 'Grid'));
+}
+
 function favoritesView() {
   const open = state.playlists.find((p) => p.id === state.playlist);
   if (open) return playlistView(open);
   const favs = state.favorites.map(resolve).filter(Boolean);
-  return [h('h1', {}, 'Favorites'),
-    favs.length ? trackList(favs) : empty('No favorites yet', 'Tap the heart on anything you want to keep close.'),
+  const has = state.playlists.length > 0;
+  // With playlists to show, an empty favorites list is one quiet line, not a big card.
+  const favorites = favs.length ? trackList(favs)
+    : has ? h('p', { className: 'muted note' }, 'No favorites yet. Tap the heart on a song to keep it here.')
+    : empty('No favorites yet', 'Tap the heart on anything you want to keep close.');
+  return [h('div', { className: 'head' }, h('h1', {}, 'Favorites'), has ? viewSwitch() : null),
+    favorites,
     h('div', { className: 'head' }, h('h2', {}, 'Playlists'), iconBtn('plus', 'New playlist', () => ask('New playlist', 'Name', async (name) => {
       state.playlists.push({ id: String(Date.now()), name, tracks: [] }); await savePlaylists(); render();
     }))),
-    state.playlists.length ? h('ul', { className: 'list playlists' }, state.playlists.map((p) => h('li', {},
-      h('button', { type: 'button', className: 'item', 'aria-label': `Open ${p.name}`, onclick: () => { state.playlist = p.id; render(); view.scrollTop = 0; } },
-        h('span', { className: 'art' }, icon('queue')), metaBox(p.name, `${p.tracks.length} ${p.tracks.length === 1 ? 'song' : 'songs'}`), icon('back')),
-      iconBtn('play', `Play ${p.name}`, () => { const t = p.tracks.map(resolve).filter(Boolean); t.length ? player.setQueue(t) : toast('This playlist is empty'); })
-    ))) : h('p', { className: 'muted' }, 'No playlists yet. Tap + to make one.')];
+    has ? playlistRows(state.plView === 'grid') : h('p', { className: 'muted' }, 'No playlists yet. Tap + to make one.')];
 }
 
 function wallpaperControls() {
@@ -577,12 +605,12 @@ function playbackTools() {
 
 function playbackLog() {
   const rows = player.log;
-  if (!rows.length) return h('p', { className: 'muted' }, 'Nothing has gone wrong. If a song ever skips, the reason shows up here.');
+  if (!rows.length) return h('p', { className: 'muted' }, 'Nothing has gone wrong. If a song ever skips, the reason shows up here. The log clears itself when you close the app.');
   const text = rows.map((r) => `${new Date(r.at).toLocaleTimeString()} | ${r.title} | ${r.kind} | ${r.reason}`).join('\n');
   return h('div', {}, h('p', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, text),
     h('div', { className: 'row-actions' },
       button('Copy', async () => { try { await navigator.clipboard.writeText(`mousikí ${VERSION}\n${text}`); toast('Copied'); } catch { toast('Could not copy'); } }, 'primary'),
-      button('Clear', async () => { player.log.length = 0; await db.set('playlog', []); render(); })));
+      button('Clear', () => { player.log.length = 0; render(); })));
 }
 
 function settingsView() {
@@ -909,7 +937,9 @@ async function init() {
     [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort] = await Promise.all(
       [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title')]);
     state.hiddenRadio = await db.get('hiddenRadio', []);
-    player.log = await db.get('playlog', []);
+    state.plView = await db.get('plView', 'list');
+    player.log = []; // the playback log lasts until the app is closed
+    db.set('playlog', []).catch(() => {}); // and drops what older versions kept
     if (canScan()) mergeDevice(await db.get('deviceTracks', [])); // last scan, shown at once
     await player.restore(state.library);
   } catch (e) {
