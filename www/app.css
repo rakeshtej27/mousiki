@@ -358,3 +358,5 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 .cover.from-right { animation: from-right .28s ease both; }
 .cover.from-left { animation: from-left .28s ease both; }
 @media (prefers-reduced-motion: reduce) { .cover.from-right, .cover.from-left { animation: none; } }
+
+.quality { text-align: center; margin: 10px 0 2px; font-size: .78rem; letter-spacing: .01em; font-variant-numeric: tabular-nums; }

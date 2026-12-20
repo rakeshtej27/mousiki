@@ -69,10 +69,14 @@ export async function searchArchive(query) {
   }));
 }
 
-export function archiveTracksFrom(item, data) {
-  const files = (data.files || []).filter((f) => /\.(mp3|ogg|m4a)$/i.test(f.name) && f.private !== 'true' && f.private !== true); // restricted files cannot be played
-  const mp3 = files.filter((f) => /\.mp3$/i.test(f.name));
-  return (mp3.length ? mp3 : files).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).map((f) => ({
+/** The playable files of an Internet Archive item. With `lossless`, FLAC files are used when the item has them. */
+export function archiveTracksFrom(item, data, { lossless = false } = {}) {
+  const files = (data.files || []).filter((f) => f.private !== 'true' && f.private !== true); // restricted files cannot be played
+  const by = (re) => files.filter((f) => re.test(f.name));
+  const flac = lossless ? by(/\.flac$/i) : [];
+  const mp3 = by(/\.mp3$/i);
+  const pool = flac.length ? flac : mp3.length ? mp3 : by(/\.(ogg|m4a)$/i);
+  return pool.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })).map((f) => ({
     id: `ia:${item.identifier}/${f.name}`,
     type: 'stream',
     title: f.title || f.name.replace(/\.[^.]+$/, ''),
@@ -83,8 +87,8 @@ export function archiveTracksFrom(item, data) {
   }));
 }
 
-export async function archiveTracks(item) {
-  return archiveTracksFrom(item, await getJson(`https://archive.org/metadata/${encodeURIComponent(item.identifier)}`, 15000));
+export async function archiveTracks(item, options) {
+  return archiveTracksFrom(item, await getJson(`https://archive.org/metadata/${encodeURIComponent(item.identifier)}`, 15000), options);
 }
 
 // ---- Lyrics (LRCLIB) ----

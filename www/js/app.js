@@ -1,5 +1,6 @@
 import * as db from './db.js';
 import { COUNTRIES } from './countries.js';
+import { isLossless, losslessName, qualityText, readQuality, probe } from './quality.js';
 import * as sources from './sources.js';
 import { Player, BANDS } from './player.js';
 import { readTags } from './tags.js';
@@ -15,7 +16,7 @@ const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
 const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
-  playlist: null, plView: 'list', hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
+  playlist: null, plView: 'list', onlyLossless: false, preferLossless: false, hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
 function h(tag, props = {}, ...children) {
@@ -185,7 +186,7 @@ function trackList(tracks, menuExtra) {
       if (t.id === player.current?.id) { openNow(); return; }
       player.setQueue(tracks, i); if (t.type === 'radio') sources.countRadioClick(t.id);
     } },
-      artBox(t.art), metaBox(t.title, t.artist || 'Unknown artist'), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
+      artBox(t.art), metaBox(t.title, [t.artist || 'Unknown artist', losslessName(t)].filter(Boolean).join(' · ')), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
     iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, menuExtra?.(t) || [])));
     rowSwipe(li, t);
     if (t.device && !t.art) { li._track = t; artWatcher?.observe(li); }
@@ -227,6 +228,8 @@ async function importFiles(fileList) {
       const fallback = nameFromFile(file.name);
       const track = { id, type: 'local', title: tags.title || fallback.title, artist: tags.artist || fallback.artist, album: tags.album || '',
         art: tags.picture ? await thumbnail(tags.picture) : '', added: Date.now() + n };
+      const quality = await readQuality(file); // sample rate and bit depth of FLAC and WAV files
+      if (quality) track.quality = quality;
       await db.addTrack(track, file);
       have.add(id);
       state.library.push(track);
@@ -303,10 +306,12 @@ function removeButton(t) {
 
 function libraryView() {
   const sorted = [...state.library].sort(SORTS[state.sort][1]);
+  const lossless = sorted.filter(isLossless).length;
+  if (!lossless) state.onlyLossless = false;
   const results = h('div');
   const draw = () => {
     const q = state.filter.toLowerCase();
-    const rows = sorted.filter((t) => !q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q));
+    const rows = sorted.filter((t) => (!state.onlyLossless || isLossless(t)) && (!q || `${t.title} ${t.artist} ${t.album}`.toLowerCase().includes(q)));
     results.replaceChildren(rows.length ? trackList(rows.slice(0, state.limit), removeButton) : h('p', { className: 'muted' }, 'No matches'));
     if (rows.length > state.limit) results.append(button('Show more', () => { state.limit += 200; draw(); }));
   };
@@ -327,6 +332,10 @@ function libraryView() {
     h('div', { className: 'search' }, h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Search', 'aria-label': 'Search your music', value: state.filter,
       oninput: (e) => { state.filter = e.target.value; state.limit = 200; draw(); } }),
       iconBtn('plus', 'Add music files', pickFiles, 'boxed'), canFolder && iconBtn('library', 'Add a folder', () => $('#folder').click(), 'boxed')),
+    // Only offered when the library has lossless files.
+    lossless > 0 && h('div', { className: 'chips', role: 'group', 'aria-label': 'Filter' },
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(state.onlyLossless), title: 'Show only FLAC, WAV and other lossless files',
+        onclick: () => { state.onlyLossless = !state.onlyLossless; db.set('onlyLossless', state.onlyLossless); state.limit = 200; render(); } }, `Lossless · ${lossless}`)),
     h('div', { className: 'chips', role: 'group', 'aria-label': 'Sort by' }, Object.entries(SORTS).map(([key, [label]]) =>
       h('button', { type: 'button', className: 'chip', 'aria-pressed': String(state.sort === key), onclick: () => { state.sort = key; db.set('sort', key); render(); } }, label))),
     results];
@@ -417,7 +426,7 @@ async function openAlbum(item) {
   const album = { item, tracks: 'loading' };
   state.discover.album = album;
   render();
-  try { album.tracks = await sources.archiveTracks(item); }
+  try { album.tracks = await sources.archiveTracks(item, { lossless: state.preferLossless }); }
   catch { album.tracks = 'error'; }
   if (state.tab === 'discover' && state.discover.album === album) render();
 }
@@ -641,6 +650,10 @@ function settingsView() {
     section('Radio', state.hiddenRadio.length
       ? h('div', { className: 'row-actions' }, button(`Show ${state.hiddenRadio.length} hidden ${state.hiddenRadio.length === 1 ? 'station' : 'stations'}`, async () => { state.hiddenRadio = []; await db.set('hiddenRadio', []); render(); }))
       : h('p', { className: 'muted' }, 'Hide a station from its ⋯ menu in Radio. Hidden stations are listed here.')),
+    section('Sound quality',
+      h('label', { className: 'switch' }, 'Prefer lossless in Discover', h('input', { type: 'checkbox', checked: state.preferLossless,
+        onchange: (e) => { state.preferLossless = e.target.checked; db.set('preferLossless', state.preferLossless); } })),
+      h('p', { className: 'muted' }, 'Uses FLAC files when a free album has them. They sound identical to the recording but are about 5 to 10 times larger than MP3, so they use more data and load slower. Songs on your device play exactly as they are stored.')),
     section('Sleep timer', sleepControls()),
     section('Swipe to change songs',
       h('div', { className: 'row-actions', role: 'group', 'aria-label': 'Swipe to change songs' },
@@ -768,6 +781,7 @@ function renderNow() {
       h('div', { className: 'head' }, metaBox(t.title, t.artist), h('span', { className: 'pair' }, sleepButton(), iconBtn('heart', isFav(t) ? 'Remove favorite' : 'Add favorite', () => toggleFav(t), isFav(t) ? 'on' : ''))),
       !live && h('input', { type: 'range', id: 'seek', min: 0, max: 1000, value: 0, 'aria-label': 'Position', oninput: (e) => player.seek((e.target.value / 1000) * player.duration) }),
       !live && h('div', { className: 'times' }, h('span', { id: 'elapsed' }), h('span', { id: 'total' })),
+      !live && qualityText(t) && h('p', { className: 'quality muted', id: 'quality' }, `Lossless · ${qualityText(t)}`),
       h('div', { className: 'controls' },
         toggleBtn('shuffle', 'Shuffle', player.shuffle, () => player.setShuffle(!player.shuffle)),
         iconBtn('prev', 'Previous', () => player.prev()), playButton(), iconBtn('next', 'Next', () => player.next()),
@@ -868,6 +882,8 @@ player.addEventListener('track', () => {
   if (!now.hidden) { renderNow(); loadLyrics(); }
   if (lyricsOpen) { if (t && t.type !== 'radio') renderLyrics(); else closeLyrics(); }
   fillCover(t);
+  // Sample rate and bit depth of a lossless song on the phone or from a stream appear once its header is read.
+  if (t && isLossless(t) && !t.quality) probe(t).then((q) => { if (q && player.current === t && !now.hidden) renderNow(); });
 });
 player.addEventListener('state', () => { document.body.classList.toggle('playing', player.playing); renderMini(); if (!now.hidden) renderNow(); });
 player.addEventListener('queue', () => { if (!now.hidden && panel === 'queue') renderNow(); });
@@ -934,8 +950,9 @@ window.addEventListener('offline', () => toast('You are offline. Your own files 
 
 async function init() {
   try {
-    [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort] = await Promise.all(
-      [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title')]);
+    [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort, state.onlyLossless, state.preferLossless] = await Promise.all(
+      [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title'),
+        db.get('onlyLossless', false), db.get('preferLossless', false)]);
     state.hiddenRadio = await db.get('hiddenRadio', []);
     state.plView = await db.get('plView', 'list');
     player.log = []; // the playback log lasts until the app is closed

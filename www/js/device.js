@@ -4,6 +4,7 @@ import * as db from './db.js';
 import { readTags } from './tags.js';
 import { nameFromFile } from './util.js';
 import { NativeAudio } from './native-audio.js';
+import { isLossless, readQuality } from './quality.js';
 
 const android = () => window.Capacitor?.getPlatform?.() === 'android';
 export const canScan = () => !!window.mousikiDesktop?.scanMusic || android();
@@ -134,9 +135,12 @@ async function scanDesktop(thumbnail) {
     const src = `app://mousiki/_music/${f.id}`;
     let info = cache[key];
     if (!info) {
-      const tags = await readTags(rangedFile(src, f.name, f.size));
+      const file = rangedFile(src, f.name, f.size);
+      const tags = await readTags(file);
       const fallback = nameFromFile(f.name);
       info = { title: tags.title || fallback.title, artist: tags.artist || fallback.artist, album: tags.album || '', art: tags.picture ? await thumbnail(tags.picture) : '' };
+      const quality = isLossless({ file: f.name }) ? await readQuality(file) : null; // sample rate and bit depth of FLAC and WAV files
+      if (quality) info.quality = quality;
     }
     next[key] = info;
     tracks.push({ id: `local:device:${f.id}`, type: 'local', device: true, file: `${f.name}:${f.size}`, added: f.mtime, src, ...info });

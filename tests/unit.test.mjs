@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { formatTime, parseLrc, shuffled, nameFromFile, cleanQuery, clampMinutes, formatMinutes, fadeFactor } from '../www/js/util.js';
 import { readTags } from '../www/js/tags.js';
 import { swipeAction } from '../www/js/swipe.js';
+import { parseQuality, describe as describeQuality, isLossless, qualityText, probe } from '../www/js/quality.js';
+import { archiveTracksFrom } from '../www/js/sources.js';
 import { paletteFrom, seedFromPixels, contrast } from '../www/js/palette.js';
 
 test('formatTime', () => {
@@ -122,4 +124,69 @@ test('desktop scan finds music and serves byte ranges only for scanned files', a
   assert.equal((await ask('bytes=-10')).headers.get('content-range'), 'bytes 39990-39999/40000');
   assert.equal((await ask('bytes=50000-')).status, 416);
   assert.equal((await library.serve('../../etc/passwd', new Request('http://x/'))).status, 404);
+});
+
+// ---- lossless audio ----
+const flacHeader = (rate, channels, bits) => {
+  const b = new Uint8Array(42);
+  b.set([0x66, 0x4c, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22]);
+  b[18] = rate >> 12; b[19] = (rate >> 4) & 255; b[20] = ((rate & 15) << 4) | ((channels - 1) << 1) | ((bits - 1) >> 4); b[21] = ((bits - 1) & 15) << 4;
+  return b;
+};
+const wavHeader = (rate, channels, bits, tag = 1, junk = 0) => {
+  const b = new Uint8Array(12 + (junk ? 8 + junk : 0) + 24);
+  const dv = new DataView(b.buffer);
+  b.set([0x52, 0x49, 0x46, 0x46], 0); b.set([0x57, 0x41, 0x56, 0x45], 8);
+  let o = 12;
+  if (junk) { b.set([0x4a, 0x55, 0x4e, 0x4b], o); dv.setUint32(o + 4, junk, true); o += 8 + junk; }
+  b.set([0x66, 0x6d, 0x74, 0x20], o); dv.setUint32(o + 4, 16, true);
+  dv.setUint16(o + 8, tag, true); dv.setUint16(o + 10, channels, true); dv.setUint32(o + 12, rate, true); dv.setUint16(o + 22, bits, true);
+  return b;
+};
+
+test('FLAC header gives sample rate, bit depth and channels', () => {
+  assert.deepEqual(parseQuality(flacHeader(96000, 2, 24)), { codec: 'FLAC', rate: 96000, bits: 24, channels: 2 });
+  assert.equal(describeQuality(parseQuality(flacHeader(44100, 2, 16))), 'FLAC · 16-bit / 44.1 kHz');
+  assert.equal(describeQuality(parseQuality(flacHeader(192000, 6, 24))), 'FLAC · 24-bit / 192 kHz · 6 channels');
+});
+
+test('WAV header is found even after a JUNK chunk', () => {
+  assert.equal(describeQuality(parseQuality(wavHeader(48000, 2, 24))), 'WAV · 24-bit / 48 kHz');
+  assert.equal(describeQuality(parseQuality(wavHeader(44100, 1, 16, 1, 28))), 'WAV · 16-bit / 44.1 kHz · mono');
+  assert.equal(describeQuality(parseQuality(wavHeader(96000, 2, 32, 3))), 'WAV · 32-bit float / 96 kHz');
+});
+
+test('anything else is not read as lossless', () => {
+  assert.equal(parseQuality(new Uint8Array(64)), null);
+  assert.equal(parseQuality(new TextEncoder().encode('ID3 this is an mp3 header and nothing else here')), null);
+  assert.equal(parseQuality(flacHeader(0, 2, 16)), null);
+});
+
+test('lossless songs are recognised by their file name, radio never is', () => {
+  assert.ok(isLossless({ id: 'local:Song.FLAC:123' }));
+  assert.ok(isLossless({ file: 'a b.wav:99', device: true }));
+  assert.ok(isLossless({ url: 'https://archive.org/download/x/01.flac' }));
+  assert.ok(!isLossless({ id: 'local:Song.mp3:123' }));
+  assert.ok(!isLossless({ type: 'radio', url: 'https://x/stream.flac' }));
+  assert.equal(qualityText({ id: 'local:a.flac:1' }), 'FLAC');
+  assert.equal(qualityText({ id: 'local:a.flac:1', quality: { codec: 'FLAC', rate: 48000, bits: 24, channels: 2 } }), 'FLAC · 24-bit / 48 kHz');
+  assert.equal(qualityText({ id: 'local:a.mp3:1' }), '');
+});
+
+test('probe reads only the start of a file on the phone', async () => {
+  const bytes = flacHeader(88200, 2, 24);
+  let asked;
+  const fetcher = async (url, init) => { asked = init.headers.Range; return new Response(new Blob([bytes, new Uint8Array(100000)])); };
+  const q = await probe({ id: 'local:device:1', file: 'x.flac:5', src: 'http://localhost/x' }, fetcher);
+  assert.equal(describeQuality(q), 'FLAC · 24-bit / 88.2 kHz');
+  assert.equal(asked, 'bytes=0-4095');
+  assert.equal(await probe({ id: 'local:device:2', file: 'x.mp3:5', src: 'http://localhost/x' }, async () => { throw new Error('not asked'); }), null);
+});
+
+test('Internet Archive: lossless only when asked, and only when the item has FLAC', () => {
+  const item = { identifier: 'live', title: 'Live', artist: 'Band', art: '' };
+  const data = { files: [{ name: '02.mp3' }, { name: '01.mp3' }, { name: '01.flac' }, { name: '02.flac' }, { name: '03.flac', private: 'true' }] };
+  assert.deepEqual(archiveTracksFrom(item, data).map((t) => t.url.split('/').pop()), ['01.mp3', '02.mp3']);
+  assert.deepEqual(archiveTracksFrom(item, data, { lossless: true }).map((t) => t.url.split('/').pop()), ['01.flac', '02.flac']);
+  assert.deepEqual(archiveTracksFrom(item, { files: [{ name: 'a.mp3' }] }, { lossless: true }).map((t) => t.url.split('/').pop()), ['a.mp3']);
 });
