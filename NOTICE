@@ -1,0 +1,8 @@
+mousikí
+Copyright the mousikí developers. Released under the MIT licence (see LICENSE).
+
+www/js/convert.js contains a JavaScript port of the ALAC (Apple Lossless) decoder.
+It follows Apple's reference decoder (http://alac.macosforge.org) and the port by Jens Nockert and Devon Govett
+(https://github.com/audiocogs/alac.js), both released under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). The decoder was extended to 20, 24 and 32-bit audio and
+fitted to a small MP4 reader.

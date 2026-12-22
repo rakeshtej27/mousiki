@@ -2,7 +2,8 @@
 
 A music player for phones, tablets, computers and TVs. One codebase, no accounts, no tracking.
 
-- **Your files:** MP3, M4A, AAC, FLAC, OGG, Opus, WAV (what each device can decode). Tags and cover art, playlists, favorites, offline.
+- **Your files:** MP3, M4A, AAC, FLAC, OGG, Opus, WAV (what each device can decode), plus lossless ALAC and AIFF, which the app converts to WAV sample for sample as they play. Tags and cover art, playlists, favorites, offline.
+- **Lossless:** FLAC, WAV, ALAC and AIFF show their real sample rate and bit depth. Experimental bit-perfect output to a USB DAC on Android 14 and newer (off by default, untested on hardware).
 - **Radio:** the Radio Browser directory, plus your own https stream addresses.
 - **Discover:** netlabel releases and live concerts from the Internet Archive.
 - **Looks:** six themes (Moss, Onyx, Tide, Ember, Plum, Paper), frosted or solid panels, layouts that follow the screen from phone to 4K TV.

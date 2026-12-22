@@ -1,6 +1,7 @@
 // Playback engine: queue, shuffle/repeat, error recovery, equalizer, sleep timer, system media controls.
 import * as db from './db.js';
 import { pickRoute, playUrl, markNativeFailed, getRoute } from './device.js';
+import { extOf, isLossless, probe } from './quality.js';
 import { NativeAudio } from './native-audio.js';
 import { shuffled, clampMinutes, fadeFactor } from './util.js';
 
@@ -15,6 +16,11 @@ export class Player extends EventTarget {
     this.shuffle = false;
     this.repeat = 'off';
     this.queuedEnd = 0; // end of the songs added with Add to queue
+    this.forceConvert = new Set(); // songs the player could not open as they are: tried once as a converted WAV
+    this.bitPerfect = false; // experimental: ask a USB DAC for bit-perfect output (Android 14+), set from Settings
+    this.bitPerfectNote = ''; // what Android answered, shown in Settings
+    this.triedConvert = new Set();
+    this.converted = null; // the last converted song, kept so a retry or a replay does not convert again
     this.legacy = new Set(); // device songs that failed through the app's own server and use the older route
     this.log = [];
     this.volume = 1;
@@ -154,8 +160,10 @@ export class Player extends EventTarget {
     clearTimeout(this.retryTimer);
     this.stop();
     if (!track) { if (this.nativeOwned) { this.nativeEl.finish(true); this.nativeOwned = false; } return; }
-    this.route = track.src ? pickRoute(track, this.legacy.has(track.id)) : '';
-    this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' ? this.localEl : this.remoteEl;
+    // ALAC and AIFF are not understood by the browser engine (or reliably by Android's player): they are played as a converted WAV.
+    const convert = track.type !== 'radio' && this.#mustConvert(track);
+    this.route = track.src && !convert ? pickRoute(track, this.legacy.has(track.id)) : '';
+    this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' || convert ? this.localEl : this.remoteEl;
     this.#volume(this.volume * (this.sleepAt ? fadeFactor(this.sleepLeft) : 1));
     this.syncKey = '';
     if (this.route === 'native') this.nativeEl.meta = { title: track.title, artist: track.artist || '' };
@@ -165,7 +173,10 @@ export class Player extends EventTarget {
     this.#metadata();
     try {
       let src = track.url;
-      if (track.src) {
+      if (convert) {
+        src = await this.#convertedUrl(track, token);
+        if (token !== this.token) return;
+      } else if (track.src) {
         src = playUrl(track, this.route); // found on the device: played in place
       } else if (track.type === 'local') {
         const blob = await db.getBlob(track.id);
@@ -180,7 +191,11 @@ export class Player extends EventTarget {
         this.hls.on(window.Hls.Events.ERROR, (_, d) => { if (d.fatal && token === this.token) this.#fail(); });
         this.hls.loadSource(src);
         this.hls.attachMedia(this.el);
-      } else this.el.src = src;
+      } else {
+        if (this.route === 'native') await this.#bitPerfectFor(track);
+        if (token !== this.token) return;
+        this.el.src = src;
+      }
       if (startAt > 0 && track.type !== 'radio') {
         this.el.addEventListener('loadedmetadata', () => { if (token === this.token) this.el.currentTime = startAt; }, { once: true });
       }
@@ -189,6 +204,64 @@ export class Player extends EventTarget {
       if (token === this.token) this.#fail(e);
     }
     this.save();
+  }
+
+  /**
+   * Bit-perfect output is requested before a lossless song starts (the stream has to be opened afterwards, in the song's own
+   * sample rate) and withdrawn for anything else. A failure here never stops the song.
+   */
+  async #bitPerfectFor(track) {
+    if (!this.bitPerfect && !this.bpActive) return;
+    try {
+      const wanted = this.bitPerfect && isLossless(track) && track.type !== 'radio';
+      const q = wanted ? await probe(track).catch(() => null) : null;
+      const r = await this.nativeEl.bitPerfect(wanted, q?.rate || 0, q?.bits || 16);
+      this.bpActive = !!r?.active;
+      this.bitPerfectNote = wanted ? r?.message || '' : this.bitPerfect ? 'Not used for this song: only lossless songs on the phone play bit-perfect.' : '';
+    } catch { this.bpActive = false; }
+    this.emit('bitperfect');
+  }
+
+  /** Settings switch. Turning it off withdraws the request at once. */
+  async setBitPerfect(on) {
+    this.bitPerfect = on;
+    if (!on) { this.bitPerfectNote = ''; if (this.bpActive) { this.bpActive = false; await this.nativeEl.bitPerfect(false); } this.emit('bitperfect'); }
+    else this.bitPerfectNote = 'Takes effect from the next lossless song.';
+    this.emit('bitperfect');
+  }
+
+  #mustConvert(track) {
+    const ext = extOf(track);
+    return ext === 'aif' || ext === 'aiff' || ext === 'alac' || this.forceConvert.has(track.id);
+  }
+
+  /** Reads the whole file and turns it into WAV (same samples, nothing lost). Returns an address the audio element can play. */
+  async #convertedUrl(track, token) {
+    if (this.converted?.id !== track.id) {
+      this.emit('message', 'Preparing lossless file…');
+      let buffer;
+      if (track.type === 'local' && !track.src) {
+        const blob = await db.getBlob(track.id);
+        if (!blob) throw new Error('File is missing from storage');
+        buffer = await blob.arrayBuffer();
+      } else {
+        const res = await fetch(track.src ? playUrl(track, pickRoute(track, true)) : track.url);
+        if (!res.ok) throw new Error(`The file could not be read (HTTP ${res.status})`);
+        buffer = await res.arrayBuffer();
+      }
+      if (token !== this.token) return '';
+      const ext = extOf(track);
+      const { convertToWav } = await import('./convert.js');
+      let wav;
+      try { wav = await convertToWav(buffer, ext === 'aif' || ext === 'aiff' ? 'AIFF' : 'ALAC'); } catch (e) {
+        if (e.message === 'Not an ALAC file') this.forceConvert.delete(track.id); // an ordinary AAC file: the failure was something else
+        throw e;
+      }
+      this.converted = { id: track.id, blob: wav };
+    }
+    if (token !== this.token) return '';
+    this.objectUrl = URL.createObjectURL(this.converted.blob);
+    return this.objectUrl;
   }
 
   async #start(token = this.token) {
@@ -349,6 +422,13 @@ export class Player extends EventTarget {
     if (!track || !this.wantPlay) return;
     const reason = this.#reason(e);
     this.#record(track, reason);
+    // A file the player cannot open may be ALAC or AIFF: it gets one try as a converted WAV before the usual recovery.
+    if (track.type !== 'radio' && !this.triedConvert.has(track.id) && /^(m4a|mp4|aif|aiff)$/.test(extOf(track))) {
+      this.triedConvert.add(track.id);
+      this.forceConvert.add(track.id);
+      this.retryTimer = setTimeout(() => this.load(0), 50);
+      return;
+    }
     if (track.type !== 'local' && navigator.onLine === false) {
       this.emit('message', 'You are offline. Playback resumes when the connection returns.');
       return;

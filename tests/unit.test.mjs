@@ -10,6 +10,7 @@ import { formatTime, parseLrc, shuffled, nameFromFile, cleanQuery, clampMinutes,
 import { readTags } from '../www/js/tags.js';
 import { swipeAction } from '../www/js/swipe.js';
 import { parseQuality, describe as describeQuality, isLossless, qualityText, probe } from '../www/js/quality.js';
+import { alacToWav, aiffToWav, sniffAlac } from '../www/js/convert.js';
 import { archiveTracksFrom } from '../www/js/sources.js';
 import { paletteFrom, seedFromPixels, contrast } from '../www/js/palette.js';
 
@@ -189,4 +190,62 @@ test('Internet Archive: lossless only when asked, and only when the item has FLA
   assert.deepEqual(archiveTracksFrom(item, data).map((t) => t.url.split('/').pop()), ['01.mp3', '02.mp3']);
   assert.deepEqual(archiveTracksFrom(item, data, { lossless: true }).map((t) => t.url.split('/').pop()), ['01.flac', '02.flac']);
   assert.deepEqual(archiveTracksFrom(item, { files: [{ name: 'a.mp3' }] }, { lossless: true }).map((t) => t.url.split('/').pop()), ['a.mp3']);
+});
+
+// ---- ALAC and AIFF conversion: checked sample for sample against ffmpeg's own decoding of the same files ----
+const dir = mkdtempSync(join(tmpdir(), 'mousiki-conv-'));
+const ff = (...a) => execFileSync('ffmpeg', ['-v', 'error', '-y', ...a]);
+const pcmOf = (wav) => { const b = Buffer.from(wav); for (let o = 12; o + 8 <= b.length;) { const id = b.toString('ascii', o, o + 4), n = b.readUInt32LE(o + 4); if (id === 'data') return b.subarray(o + 8, o + 8 + n); o += 8 + n + (n & 1); } };
+const fileLike = (buf) => ({ size: buf.length, name: 'x.m4a', slice: (a, b) => new Blob([buf.subarray(a, b)]) });
+const noise = (rate, ch, colour = 'white') => ['-f', 'lavfi', '-i', `anoisesrc=d=2:r=${rate}:c=${colour}:a=${colour === 'white' ? 0.9 : 0.3}`, '-ac', String(ch)];
+
+// White noise makes ffmpeg store raw ("escape") frames; pink noise makes it use the compressed path, so both are covered.
+for (const [name, rate, ch, fmt, bits, colour] of [['16-bit stereo', 44100, 2, 's16p', 16, 'pink'], ['24-bit stereo', 96000, 2, 's32p', 24, 'pink'], ['16-bit mono', 48000, 1, 's16p', 16, 'pink'],
+  ['24-bit mono', 48000, 1, 's32p', 24, 'pink'], ['24-bit stereo, raw frames', 48000, 2, 's32p', 24, 'white'], ['16-bit mono, raw frames', 44100, 1, 's16p', 16, 'white']]) {
+  test(`ALAC ${name} decodes to exactly the samples ffmpeg decodes`, async () => {
+    const id = `${bits}${ch}${colour}`, file = join(dir, `a${id}.m4a`);
+    ff(...noise(rate, ch, colour), '-ar', String(rate), '-c:a', 'alac', '-sample_fmt', fmt, file);
+    ff('-i', file, '-c:a', `pcm_s${bits}le`, join(dir, `a${id}.wav`));
+    const mine = pcmOf(await (await alacToWav(readFileSync(file))).arrayBuffer());
+    assert.ok(mine.equals(pcmOf(readFileSync(join(dir, `a${id}.wav`)))), 'samples differ');
+    const head = Buffer.from(await (await alacToWav(readFileSync(file))).slice(0, 44).arrayBuffer());
+    assert.deepEqual([head.readUInt16LE(22), head.readUInt32LE(24), head.readUInt16LE(34)], [ch, rate, bits]);
+  });
+}
+
+test('ALAC: quality is read from the index box wherever it is, and AAC is not mistaken for it', async () => {
+  const early = join(dir, 'early.m4a'), late = join(dir, 'late.m4a'), aac = join(dir, 'aac.m4a');
+  ff(...noise(44100, 2), '-c:a', 'alac', '-sample_fmt', 's16p', '-movflags', '+faststart', early);
+  ff(...noise(44100, 2), '-c:a', 'alac', '-sample_fmt', 's16p', late);
+  ff(...noise(44100, 2), '-c:a', 'aac', aac);
+  assert.deepEqual(await sniffAlac(fileLike(readFileSync(early))), { codec: 'ALAC', rate: 44100, bits: 16, channels: 2 });
+  assert.deepEqual(await sniffAlac(fileLike(readFileSync(late))), { codec: 'ALAC', rate: 44100, bits: 16, channels: 2 });
+  assert.equal(await sniffAlac(fileLike(readFileSync(aac))), null);
+  await assert.rejects(alacToWav(readFileSync(aac)), /Not an ALAC file/);
+});
+
+test('ALAC: a damaged file fails with an error instead of hanging or crashing', async () => {
+  const file = join(dir, 'broken.m4a');
+  ff(...noise(44100, 2), '-c:a', 'alac', file);
+  const bytes = readFileSync(file);
+  const start = bytes.indexOf(Buffer.from('mdat')) + 4;
+  for (let i = start; i < start + 4000; i++) bytes[i] = (i * 31) & 255; // scramble the first frames
+  await assert.rejects(alacToWav(bytes));
+});
+
+for (const [name, codec, bits] of [['16-bit', 'pcm_s16be', 16], ['24-bit', 'pcm_s24be', 24]]) {
+  test(`AIFF ${name}: converted to WAV with the same samples and read for its quality`, async () => {
+    const file = join(dir, `t${bits}.aiff`), ref = join(dir, `t${bits}.ref.wav`);
+    ff(...noise(48000, 2), '-ar', '48000', '-c:a', codec, file);
+    ff('-i', file, '-c:a', `pcm_s${bits}le`, ref);
+    assert.ok(pcmOf(await aiffToWav(readFileSync(file)).arrayBuffer()).equals(pcmOf(readFileSync(ref))));
+    assert.equal(describeQuality(parseQuality(new Uint8Array(readFileSync(file).subarray(0, 4096)))), `AIFF · ${bits}-bit / 48 kHz`);
+  });
+}
+
+test('ALAC and AIFF count as lossless by name, including a format found by reading the file', () => {
+  assert.ok(isLossless({ id: 'local:Song.aiff:5' }) && isLossless({ file: 'x.AIF:9' }));
+  assert.ok(isLossless({ id: 'local:Song.m4a:5', format: 'alac' }));
+  assert.ok(!isLossless({ id: 'local:Song.m4a:5' }));
+  assert.equal(qualityText({ id: 'local:Song.m4a:5', format: 'alac' }), 'ALAC');
 });

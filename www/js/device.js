@@ -139,8 +139,8 @@ async function scanDesktop(thumbnail) {
       const tags = await readTags(file);
       const fallback = nameFromFile(f.name);
       info = { title: tags.title || fallback.title, artist: tags.artist || fallback.artist, album: tags.album || '', art: tags.picture ? await thumbnail(tags.picture) : '' };
-      const quality = isLossless({ file: f.name }) ? await readQuality(file) : null; // sample rate and bit depth of FLAC and WAV files
-      if (quality) info.quality = quality;
+      const quality = (isLossless({ file: f.name }) || /\.m4a$/i.test(f.name)) ? await readQuality(file) : null; // lossless files, and which .m4a files are ALAC
+      if (quality) { info.quality = quality; if (quality.codec === 'ALAC') info.format = 'alac'; }
     }
     next[key] = info;
     tracks.push({ id: `local:device:${f.id}`, type: 'local', device: true, file: `${f.name}:${f.size}`, added: f.mtime, src, ...info });

@@ -1,8 +1,10 @@
 // Lossless audio: which songs are lossless and what their real quality is, read from the file header.
+import { sniffAlac } from './convert.js';
 const NAMES = { flac: 'FLAC', wav: 'WAV', wave: 'WAV', aif: 'AIFF', aiff: 'AIFF', alac: 'ALAC', ape: 'APE', wv: 'WavPack' };
 
 /** The file extension a track came from: device songs and imports keep their file name in `file` or `id`, streams in `url`. */
 export function extOf(t) {
+  if (/^[a-z0-9]{2,5}$/i.test(t?.format || '')) return t.format.toLowerCase(); // a format found by reading the file ('alac')
   const s = String(t?.format || t?.file || t?.name || t?.url || t?.id || '').split(/[?#]/)[0];
   const m = s.match(/\.([a-z0-9]{2,5})(?::\d+)?$/i);
   return m ? m[1].toLowerCase() : '';
@@ -10,6 +12,8 @@ export function extOf(t) {
 export const losslessName = (t) => (t?.type === 'radio' ? '' : NAMES[extOf(t)] || '');
 export const isLossless = (t) => !!losslessName(t);
 
+const be16 = (b, o) => (b[o] << 8) | b[o + 1];
+const be32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
 const le16 = (b, o) => b[o] | (b[o + 1] << 8);
 const le32 = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
 const ascii = (b, o, n) => String.fromCharCode(...b.subarray(o, o + n));
@@ -38,8 +42,24 @@ function wav(b) {
   return null;
 }
 
-/** Reads sample rate, bit depth and channels from the first bytes of a FLAC or WAV file. Null for anything else. */
-export const parseQuality = (bytes) => flac(bytes) || wav(bytes);
+/** AIFF / AIFC: the "COMM" chunk holds channels, bit depth and the sample rate as an 80-bit float. */
+function aiff(b) {
+  if (b.length < 12 || ascii(b, 0, 4) !== 'FORM' || !/^AIF[FC]$/.test(ascii(b, 8, 4))) return null;
+  for (let o = 12; o + 8 <= b.length;) {
+    const id = ascii(b, o, 4), size = be32(b, o + 4);
+    if (id === 'COMM' && o + 26 <= b.length) {
+      const exp = ((b[o + 16] & 0x7f) << 8) | b[o + 17];
+      const rate = Math.round((be32(b, o + 18) * 4294967296 + be32(b, o + 22)) * 2 ** (exp - 16383 - 63));
+      const bits = be16(b, o + 14), channels = be16(b, o + 8);
+      return rate && bits && channels ? { codec: 'AIFF', rate, bits, channels } : null;
+    }
+    o += 8 + size + (size & 1);
+  }
+  return null;
+}
+
+/** Reads sample rate, bit depth and channels from the first bytes of a FLAC, WAV or AIFF file. Null for anything else. */
+export const parseQuality = (bytes) => flac(bytes) || wav(bytes) || aiff(bytes);
 
 /** "FLAC · 24-bit / 96 kHz" */
 export function describe(q) {
@@ -51,7 +71,11 @@ export function describe(q) {
 
 /** A File picked on this device. */
 export async function readQuality(file) {
-  try { return parseQuality(new Uint8Array(await file.slice(0, 4096).arrayBuffer())); } catch { return null; }
+  try {
+    // An .m4a is lossless only when it holds ALAC (not AAC): that is found in the file's index box, wherever it sits.
+    if (/\.(m4a|mp4)$/i.test(file.name || '')) return await sniffAlac(file);
+    return parseQuality(new Uint8Array(await file.slice(0, 4096).arrayBuffer()));
+  } catch { return null; }
 }
 
 const found = new Map();
@@ -62,7 +86,7 @@ export async function probe(t, fetcher = fetch) {
   if (found.has(t.id)) return found.get(t.id);
   const url = t.src || t.url;
   let q = null;
-  if (url && /^(flac|wav|wave)$/.test(extOf(t))) {
+  if (url && /^(flac|wav|wave|aif|aiff)$/.test(extOf(t))) {
     try {
       const res = await fetcher(url, { headers: { Range: 'bytes=0-4095' } });
       const reader = res.body.getReader();

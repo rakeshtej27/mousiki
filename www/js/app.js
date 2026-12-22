@@ -182,8 +182,9 @@ function trackList(tracks, menuExtra) {
   const rows = tracks.map((t, i) => { const li = h('li', { className: t.id === cur ? 'active' : '', 'data-id': t.id },
     h('span', { className: 'swipe-hint', 'aria-hidden': 'true' }, icon('queue'), h('b', {}, 'Play next'), icon('queue')),
     h('button', { type: 'button', className: 'item', onclick: () => {
-      // The song already playing opens the player; it is not restarted.
-      if (t.id === player.current?.id) { openNow(); return; }
+      // The song already playing opens the player; it is not restarted. The current song when paused (for example the one
+      // you left off with, after reopening the app) simply plays again from where it was.
+      if (t.id === player.current?.id) { player.playing ? openNow() : player.play(); return; }
       player.setQueue(tracks, i); if (t.type === 'radio') sources.countRadioClick(t.id);
     } },
       artBox(t.art), metaBox(t.title, [t.artist || 'Unknown artist', losslessName(t)].filter(Boolean).join(' · ')), h('span', { className: 'strings', 'aria-hidden': 'true' }, h('b'), h('b'), h('b'))),
@@ -211,7 +212,7 @@ async function thumbnail(picture) {
 let importing = false;
 async function importFiles(fileList) {
   if (importing) return toast('An import is already running');
-  const files = [...fileList].filter((f) => f.type.startsWith('audio/') || /\.(mp3|m4a|aac|flac|ogg|opus|wav)$/i.test(f.name));
+  const files = [...fileList].filter((f) => f.type.startsWith('audio/') || /\.(mp3|m4a|aac|flac|ogg|opus|wav|aif|aiff)$/i.test(f.name));
   if (!files.length) return toast('No audio files found');
   importing = true;
   navigator.storage?.persist?.().catch(() => {}); // ask the system not to evict the library
@@ -222,14 +223,15 @@ async function importFiles(fileList) {
     for (const [n, file] of files.entries()) {
       const id = `local:${file.name}:${file.size}`;
       if (have.has(id)) { skipped++; continue; }
-      if (file.type && !probe.canPlayType(file.type)) { unsupported++; continue; }
+      // AIFF and ALAC are converted when played, so the browser engine's opinion of them does not count.
+      if (file.type && !/^audio\/(x-)?(aiff|mp4|m4a)$/.test(file.type) && !probe.canPlayType(file.type)) { unsupported++; continue; }
       if (n % 5 === 0) toast(`Importing ${n + 1} of ${files.length}`);
       const tags = await readTags(file);
       const fallback = nameFromFile(file.name);
       const track = { id, type: 'local', title: tags.title || fallback.title, artist: tags.artist || fallback.artist, album: tags.album || '',
         art: tags.picture ? await thumbnail(tags.picture) : '', added: Date.now() + n };
       const quality = await readQuality(file); // sample rate and bit depth of FLAC and WAV files
-      if (quality) track.quality = quality;
+      if (quality) { track.quality = quality; if (quality.codec === 'ALAC') track.format = 'alac'; }
       await db.addTrack(track, file);
       have.add(id);
       state.library.push(track);
@@ -653,7 +655,10 @@ function settingsView() {
     section('Sound quality',
       h('label', { className: 'switch' }, 'Prefer lossless in Discover', h('input', { type: 'checkbox', checked: state.preferLossless,
         onchange: (e) => { state.preferLossless = e.target.checked; db.set('preferLossless', state.preferLossless); } })),
-      h('p', { className: 'muted' }, 'Uses FLAC files when a free album has them. They sound identical to the recording but are about 5 to 10 times larger than MP3, so they use more data and load slower. Songs on your device play exactly as they are stored.')),
+      h('p', { className: 'muted' }, 'Uses FLAC files when a free album has them. They sound identical to the recording but are about 5 to 10 times larger than MP3, so they use more data and load slower. Songs on your device play exactly as they are stored.'),
+      android() && h('label', { className: 'switch' }, 'Bit-perfect over USB (experimental)', h('input', { type: 'checkbox', checked: player.bitPerfect,
+        onchange: async (e) => { await db.set('bitPerfect', e.target.checked); await player.setBitPerfect(e.target.checked); render(); } })),
+      android() && h('p', { className: 'muted bit-perfect' }, player.bitPerfectNote || 'For a USB DAC on Android 14 or newer, with lossless songs from your phone. Asks Android to send the audio to the DAC without mixing or volume changes, so the DAC’s own volume is used and the equalizer and sleep fade do nothing. Android decides whether the song qualifies, and the app cannot check what reaches the DAC.')),
     section('Sleep timer', sleepControls()),
     section('Swipe to change songs',
       h('div', { className: 'row-actions', role: 'group', 'aria-label': 'Swipe to change songs' },
@@ -886,6 +891,7 @@ player.addEventListener('track', () => {
   if (t && isLossless(t) && !t.quality) probe(t).then((q) => { if (q && player.current === t && !now.hidden) renderNow(); });
 });
 player.addEventListener('state', () => { document.body.classList.toggle('playing', player.playing); renderMini(); if (!now.hidden) renderNow(); });
+player.addEventListener('bitperfect', () => document.querySelectorAll('.bit-perfect').forEach((el) => { if (player.bitPerfectNote) el.textContent = player.bitPerfectNote; }));
 player.addEventListener('queue', () => { if (!now.hidden && panel === 'queue') renderNow(); });
 player.addEventListener('time', updateTime);
 player.addEventListener('message', (e) => toast(e.detail));
@@ -953,6 +959,7 @@ async function init() {
     [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort, state.onlyLossless, state.preferLossless] = await Promise.all(
       [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title'),
         db.get('onlyLossless', false), db.get('preferLossless', false)]);
+    player.bitPerfect = await db.get('bitPerfect', false);
     state.hiddenRadio = await db.get('hiddenRadio', []);
     state.plView = await db.get('plView', 'list');
     player.log = []; // the playback log lasts until the app is closed

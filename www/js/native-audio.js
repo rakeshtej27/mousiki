@@ -54,6 +54,10 @@ export class NativeAudio extends EventTarget {
   load() { /* nothing to reload: removeAttribute already released the player */ }
   canPlayType() { return ''; }
 
+  /** Experimental: asks a USB DAC for bit-perfect output (Android 14+). Resolves { supported, active, message }. */
+  bitPerfect(on, rate = 0, bits = 16) {
+    return plugin().setBitPerfect({ on, rate, bits }).catch((e) => ({ supported: false, active: false, message: String(e?.message || e) }));
+  }
   setEq(on, gains) { plugin().setEq({ on, gains }).catch(() => {}); }
   /**
    * The songs around the current one ({ uri, title, artist } each; previous nearest first), so Android's player can

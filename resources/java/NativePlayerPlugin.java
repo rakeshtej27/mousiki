@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
+import android.media.AudioDeviceInfo;
+import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.MediaMetadata;
@@ -19,6 +21,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import androidx.core.content.ContextCompat;
+import java.lang.reflect.Method;
+import java.util.List;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import org.json.JSONObject;
@@ -67,6 +71,8 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     private boolean sleepAfter;
     private Runnable sleepTick;
     private boolean eqOn;
+    private AudioDeviceInfo bitPerfectDevice; // the USB device that has been asked for bit-perfect playback
+    private AudioAttributes bitPerfectAttributes;
     private double[] gains = new double[5];
     private AudioFocusRequest focusRequest;
     private BroadcastReceiver receiver;
@@ -378,10 +384,97 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     public void finish(final PluginCall call) {
         onMain(call, () -> {
             releasePlayer();
+            clearBitPerfect();
             if (Boolean.TRUE.equals(call.getBoolean("now", false))) endSession();
             else { updateSession(); scheduleStop(); }
             call.resolve();
         });
+    }
+
+    /**
+     * Experimental bit-perfect output (Android 14 and newer, USB DAC only). Asks Android to send the audio to the USB device without
+     * mixing, volume scaling or effects, in the sample rate of the song. The Android 14 calls are made by name so that nothing
+     * here can stop the app from building or starting on older Android versions.
+     */
+    @PluginMethod
+    public void setBitPerfect(final PluginCall call) {
+        onMain(call, () -> {
+            JSObject result = new JSObject();
+            boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+            int rate = call.getInt("rate", 0);
+            int bits = call.getInt("bits", 16);
+            result.put("supported", Build.VERSION.SDK_INT >= 34);
+            result.put("active", false);
+            if (Build.VERSION.SDK_INT < 34) {
+                result.put("message", on ? "Needs Android 14 or newer." : "");
+                call.resolve(result);
+                return;
+            }
+            clearBitPerfect();
+            if (!on) { result.put("message", ""); call.resolve(result); return; }
+            try {
+                result.put("message", enableBitPerfect(rate, bits));
+                result.put("active", bitPerfectDevice != null);
+            } catch (Throwable e) {
+                clearBitPerfect();
+                result.put("message", "Bit-perfect is not available on this phone (" + e.getClass().getSimpleName() + ").");
+            }
+            call.resolve(result);
+        });
+    }
+
+    private String enableBitPerfect(int rate, int bits) throws Exception {
+        AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        AudioDeviceInfo usb = null;
+        for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (d.getType() == AudioDeviceInfo.TYPE_USB_DEVICE || d.getType() == AudioDeviceInfo.TYPE_USB_HEADSET) usb = d;
+        }
+        if (usb == null) return "Connect a USB DAC to use bit-perfect output.";
+        AudioAttributes attributes = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
+        List<?> supported = (List<?>) AudioManager.class.getMethod("getSupportedMixerAttributes", AudioDeviceInfo.class).invoke(am, usb);
+        if (supported == null) supported = java.util.Collections.emptyList();
+        // 16-bit songs are sent as 16-bit; anything higher is tried as 24-bit, 32-bit and float, in that order.
+        int[] wanted = bits > 16
+            ? new int[] { AudioFormat.ENCODING_PCM_24BIT_PACKED, AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_16BIT }
+            : new int[] { AudioFormat.ENCODING_PCM_16BIT, AudioFormat.ENCODING_PCM_FLOAT };
+        Object chosen = null;
+        for (int encoding : wanted) {
+            for (Object a : supported) {
+                int behavior = (Integer) a.getClass().getMethod("getMixerBehavior").invoke(a);
+                AudioFormat f = (AudioFormat) a.getClass().getMethod("getFormat").invoke(a);
+                boolean rateOk = rate <= 0 || f.getSampleRate() == rate;
+                if (behavior == 1 && rateOk && f.getEncoding() == encoding && f.getChannelMask() == AudioFormat.CHANNEL_OUT_STEREO) { chosen = a; break; }
+            }
+            if (chosen != null) break;
+        }
+        if (chosen == null) {
+            return "This DAC does not offer bit-perfect output" + (rate > 0 ? " at " + (rate / 1000.0) + " kHz" : "") + " for this song.";
+        }
+        Class<?> mixerClass = chosen.getClass();
+        Method set = AudioManager.class.getMethod("setPreferredMixerAttributes", AudioAttributes.class, AudioDeviceInfo.class, mixerClass);
+        set.invoke(am, attributes, usb, chosen);
+        bitPerfectDevice = usb;
+        bitPerfectAttributes = attributes;
+        AudioFormat f = (AudioFormat) mixerClass.getMethod("getFormat").invoke(chosen);
+        // Whether Android accepted the request is checked by asking what is set now.
+        try {
+            Object now = AudioManager.class.getMethod("getPreferredMixerAttributes", AudioAttributes.class, AudioDeviceInfo.class).invoke(am, attributes, usb);
+            if (now == null || (Integer) now.getClass().getMethod("getMixerBehavior").invoke(now) != 1) {
+                clearBitPerfect();
+                return "Android did not accept bit-perfect output for this DAC.";
+            }
+        } catch (NoSuchMethodException ignored) { /* cannot be checked: the request itself did not fail */ }
+        return "Bit-perfect requested from the USB DAC at " + (f.getSampleRate() / 1000.0) + " kHz. Volume and the equalizer do not apply.";
+    }
+
+    private void clearBitPerfect() {
+        if (bitPerfectDevice == null || Build.VERSION.SDK_INT < 34) return;
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            AudioManager.class.getMethod("clearPreferredMixerAttributes", AudioAttributes.class, AudioDeviceInfo.class).invoke(am, bitPerfectAttributes, bitPerfectDevice);
+        } catch (Throwable ignored) { /* nothing more to do */ }
+        bitPerfectDevice = null;
+        bitPerfectAttributes = null;
     }
 
     /** The equalizer: five gains in dB for 60, 230, 910, 3600 and 14000 Hz. */
