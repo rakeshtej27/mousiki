@@ -302,8 +302,16 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
                     @Override public void run() {
                         long left = sleepAt - System.currentTimeMillis();
                         if (left <= 0) {
-                            pausePlayer();
+                            // A playlist can be between songs here: the old player has completed and the next
+                            // MediaPlayer is still preparing. pausePlayer() cannot pause an unprepared player,
+                            // so its onPrepared callback would start the next song after the timer had expired.
+                            // Drop the native queue and invalidate that pending load before reporting the stop.
+                            upcoming.clear();
+                            history.clear();
+                            if (player != null && !prepared) releasePlayer();
+                            else pausePlayer();
                             cancelSleep();
+                            updateSession();
                             notifyListeners("sleepstop", new JSObject());
                             return;
                         }
