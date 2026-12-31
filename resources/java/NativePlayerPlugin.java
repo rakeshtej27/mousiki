@@ -104,6 +104,10 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
 
     @Override
     protected void handleOnDestroy() {
+        // The media player and its sleep deadline live here, while PlaybackService keeps the process
+        // alive in the foreground. Destroying the Activity must not tear either down during playback.
+        // The session callback and notification receiver still need this plugin instance for controls.
+        if (running && player != null && prepared && player.isPlaying()) return;
         try { getContext().unregisterReceiver(receiver); } catch (RuntimeException ignored) { }
         main.post(() -> { releasePlayer(); abandonFocus(); endSession(); });
     }
