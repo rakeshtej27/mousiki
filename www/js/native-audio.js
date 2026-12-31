@@ -1,6 +1,7 @@
 // Looks like an <audio> element to the player, but plays through Android's own media player (the NativePlayer
 // plugin). The web view's player cannot reliably jump around inside long files, and the system can pause it.
 const plugin = () => (NativeAudio.plugin ||= window.capacitorExports.registerPlugin('NativePlayer'));
+const localTransfers = new Map();
 
 export class NativeAudio extends EventTarget {
   constructor() {
@@ -71,7 +72,15 @@ export class NativeAudio extends EventTarget {
   setSleep(at, afterTrack = false) { plugin().sleep({ at, afterTrack }).catch(() => {}); }
 
   /** Copies an imported file into Android's private files a piece at a time for native MediaPlayer playback. */
-  async storeLocal(id, blob) {
+  storeLocal(id, blob) {
+    if (localTransfers.has(id)) return localTransfers.get(id);
+    const transfer = this.#storeLocal(id, blob);
+    localTransfers.set(id, transfer);
+    transfer.finally(() => { if (localTransfers.get(id) === transfer) localTransfers.delete(id); }).catch(() => {});
+    return transfer;
+  }
+
+  async #storeLocal(id, blob) {
     const p = plugin();
     const partSize = 256 * 1024;
     await p.beginLocal({ id });

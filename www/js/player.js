@@ -178,6 +178,9 @@ export class Player extends EventTarget {
     this.queuedEnd = at + 1;
     this.emit('queue');
     this.save();
+    if (window.Capacitor?.getPlatform?.() === 'android' && track.type === 'local' && (!track.device || this.#mustConvert(track)) && !track.nativeUri) {
+      this.prepareNativeTrack(track).then(() => this.save()).catch((e) => this.emit('message', `Could not prepare ${track.title} for Android playback: ${e.message || e}`));
+    }
     return at - this.pos;
   }
 
