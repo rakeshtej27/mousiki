@@ -1,6 +1,7 @@
 // Looks like an <audio> element to the player, but plays through Android's own media player (the NativePlayer
 // plugin). The web view's player cannot reliably jump around inside long files, and the system can pause it.
 const plugin = () => (NativeAudio.plugin ||= window.capacitorExports.registerPlugin('NativePlayer'));
+const localTransfers = new Map();
 
 export class NativeAudio extends EventTarget {
   constructor() {
@@ -69,6 +70,35 @@ export class NativeAudio extends EventTarget {
   setLoop(on) { plugin().setLoop({ on }).catch(() => {}); }
   /** Sleep timer kept in the native player: at = time in ms since 1970 (0 for none). */
   setSleep(at, afterTrack = false) { plugin().sleep({ at, afterTrack }).catch(() => {}); }
+
+  /** Copies an imported file into Android's private files a piece at a time for native MediaPlayer playback. */
+  storeLocal(id, blob) {
+    if (localTransfers.has(id)) return localTransfers.get(id);
+    const transfer = this.#storeLocal(id, blob);
+    localTransfers.set(id, transfer);
+    transfer.finally(() => { if (localTransfers.get(id) === transfer) localTransfers.delete(id); }).catch(() => {});
+    return transfer;
+  }
+
+  async #storeLocal(id, blob) {
+    const p = plugin();
+    const partSize = 256 * 1024;
+    await p.beginLocal({ id });
+    try {
+      for (let offset = 0; offset < blob.size; offset += partSize) {
+        const bytes = new Uint8Array(await blob.slice(offset, Math.min(blob.size, offset + partSize)).arrayBuffer());
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        await p.writeLocal({ id, offset, data: btoa(binary) });
+      }
+      return (await p.finishLocal({ id, size: blob.size })).uri;
+    } catch (e) {
+      p.removeLocal({ id }).catch(() => {});
+      throw e;
+    }
+  }
+
+  removeLocal(id) { return plugin().removeLocal({ id }).catch(() => {}); }
 
   _fire(type) { this.dispatchEvent(new Event(type)); }
 

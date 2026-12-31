@@ -27,7 +27,7 @@ Not supported: Apple TV, and native Samsung (Tizen) or LG (webOS) packages.
 
 ## Good to know
 
-- Imported songs are copied into app storage, so they use extra disk space. Removing the app removes them.
+- Imported songs are copied into app storage, so they use extra disk space. Android also keeps a native playback copy so local songs can keep playing with the screen locked. Removing a song or the app removes those copies.
 - Only https radio streams are listed, because phones and browsers block plain http.
 - The equalizer routes audio through Web Audio; on some phones this can affect background playback. Leave it off if so.
 - TVs often have no file picker; radio and Discover work there without one.

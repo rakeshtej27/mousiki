@@ -7,7 +7,7 @@ import { readTags } from './tags.js';
 import { formatTime, formatMinutes, clampMinutes, nameFromFile } from './util.js';
 import { initKeys } from './nav.js';
 import { initScreen } from './screen.js';
-import { canScan, scanDevice, deviceArt, getRoute, setRoute, selfTest } from './device.js';
+import { canScan, scanDevice, deviceArt, selfTest } from './device.js';
 import { VERSION } from './version.js';
 import { initSwipe, setSwipeMode, swipeMode } from './swipe.js';
 import { THEMES, look, applyLook, useImage, systemWallpaper } from './theme.js';
@@ -224,7 +224,7 @@ async function importFiles(fileList) {
       const id = `local:${file.name}:${file.size}`;
       if (have.has(id)) { skipped++; continue; }
       // AIFF and ALAC are converted when played, so the browser engine's opinion of them does not count.
-      if (file.type && !/^audio\/(x-)?(aiff|mp4|m4a)$/.test(file.type) && !probe.canPlayType(file.type)) { unsupported++; continue; }
+      if (window.Capacitor?.getPlatform?.() !== 'android' && file.type && !/^audio\/(x-)?(aiff|mp4|m4a)$/.test(file.type) && !probe.canPlayType(file.type)) { unsupported++; continue; }
       if (n % 5 === 0) toast(`Importing ${n + 1} of ${files.length}`);
       const tags = await readTags(file);
       const fallback = nameFromFile(file.name);
@@ -232,6 +232,7 @@ async function importFiles(fileList) {
         art: tags.picture ? await thumbnail(tags.picture) : '', added: Date.now() + n };
       const quality = await readQuality(file); // sample rate and bit depth of FLAC and WAV files
       if (quality) { track.quality = quality; if (quality.codec === 'ALAC') track.format = 'alac'; }
+      await player.prepareNativeTrack(track, file);
       await db.addTrack(track, file);
       have.add(id);
       state.library.push(track);
@@ -299,7 +300,7 @@ function removeButton(t) {
     if (t.device) {
       state.hidden.push(t.id); // the file itself is never touched
       await db.set('hidden', state.hidden);
-    } else await db.removeTrack(t.id);
+    } else { player.removeNativeTrack(t); await db.removeTrack(t.id); }
     state.library = state.library.filter((x) => x.id !== t.id);
     player.forget(t.id);
     render();
@@ -594,13 +595,9 @@ const EQ_PRESETS = {
 const android = () => window.Capacitor?.getPlatform?.() === 'android';
 let testText = '';
 function playbackTools() {
-  const route = getRoute();
   const out = h('pre', { className: 'muted', style: 'white-space:pre-wrap;word-break:break-word;font-size:12px' }, testText);
   return h('div', {},
-    h('div', { className: 'row-actions', role: 'group', 'aria-label': 'How songs on this phone are played' },
-      [['auto', 'Automatic'], ['native', 'Android player'], ['old', 'Older route']].map(([mode, label]) =>
-        h('button', { type: 'button', className: 'chip', 'aria-pressed': String(route === mode), onclick: () => { setRoute(mode); render(); } }, label))),
-    h('p', { className: 'muted' }, 'How songs on this phone are played. Automatic uses Android’s own player and switches to the older route if it fails. If songs stutter, skip or freeze, try another.'),
+    h('p', { className: 'muted' }, 'Android uses its native player for local songs and radio so playback and the sleep timer continue with the screen locked.'),
     h('div', { className: 'row-actions' },
       button('Test playback', async (e) => {
         const self = e.currentTarget;
