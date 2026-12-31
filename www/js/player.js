@@ -42,7 +42,9 @@ export class Player extends EventTarget {
     // Pause or play pressed on the lock screen, notification or headset is handled by Android's player itself.
     this.nativeEl.addEventListener('external', (e) => { this.wantPlay = e.detail.playing; this.#state(); this.save(); });
     this.nativeEl.addEventListener('sleepstop', () => {
-      this.wantPlay = false;
+      // Android owns the deadline while the app is backgrounded, but the current song may be
+      // playing in a web audio element. Stop the active route too when Android reports expiry.
+      this.pause();
       this.setSleep(0);
       this.#state();
       this.emit('message', 'Sleep timer stopped the music');
