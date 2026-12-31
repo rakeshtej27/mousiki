@@ -1,6 +1,6 @@
 // Playback engine: queue, shuffle/repeat, error recovery, equalizer, sleep timer, system media controls.
 import * as db from './db.js';
-import { pickRoute, playUrl, markNativeFailed, getRoute } from './device.js';
+import { pickRoute, playUrl } from './device.js';
 import { extOf, isLossless, probe } from './quality.js';
 import { NativeAudio } from './native-audio.js';
 import { shuffled, clampMinutes, fadeFactor } from './util.js';
@@ -115,7 +115,58 @@ export class Player extends EventTarget {
     this.failures = 0;
     this.queuedEnd = 0;
     this.emit('queue');
-    if (play) { this.wantPlay = true; return this.load(); }
+    if (!play) return;
+    this.wantPlay = true;
+    return this.load();
+  }
+
+  /** Makes imported Android songs files the native player can open without the WebView. */
+  async prepareNativeTrack(track, suppliedBlob = null) {
+    if (window.Capacitor?.getPlatform?.() !== 'android' || track.type !== 'local') return '';
+    const convert = this.#mustConvert(track);
+    if (track.nativeUri && (!convert || track.nativeKey?.endsWith(':native-wav'))) { track.src = track.uri = track.nativeUri; return track.nativeUri; }
+    if (track.device && !convert) return track.uri || track.src || '';
+    let blob = suppliedBlob;
+    if (!blob && !track.device) blob = await db.getBlob(track.id);
+    if (!blob && track.device) {
+      const response = await fetch(track.src || track.uri);
+      if (!response.ok) throw new Error(`Could not read ${track.title} (HTTP ${response.status})`);
+      blob = await response.blob();
+    }
+    if (!blob) throw new Error(`File is missing from storage: ${track.title}`);
+    let key = track.id;
+    let playable = blob;
+    if (convert) {
+      const { convertToWav } = await import('./convert.js');
+      const ext = extOf(track);
+      playable = await convertToWav(await blob.arrayBuffer(), ext === 'aif' || ext === 'aiff' ? 'AIFF' : 'ALAC');
+      key += ':native-wav';
+    }
+    const uri = await this.nativeEl.storeLocal(key, playable);
+    track.nativeUri = uri;
+    track.nativeKey = key;
+    track.src = track.uri = uri;
+    if (!track.device && !suppliedBlob) await db.addTrack(track, blob);
+    return uri;
+  }
+
+  removeNativeTrack(track) {
+    if (window.Capacitor?.getPlatform?.() === 'android') {
+      this.nativeEl.removeLocal(track.id);
+      this.nativeEl.removeLocal(`${track.id}:native-wav`);
+    }
+  }
+
+  async #prepareAndroidQueue(token) {
+    if (window.Capacitor?.getPlatform?.() !== 'android') return;
+    const tracks = [...new Map(this.order.map((index) => this.queue[index]).filter(Boolean).map((track) => [track.id, track])).values()];
+    const needsCopy = tracks.filter((track) => track.type === 'local' && (!track.device || this.#mustConvert(track))
+      && (!track.nativeUri || (this.#mustConvert(track) && !track.nativeKey?.endsWith(':native-wav'))));
+    if (needsCopy.length) this.emit('message', `Preparing ${needsCopy.length} local song${needsCopy.length === 1 ? '' : 's'} for Android playback`);
+    for (const [index, track] of needsCopy.entries()) {
+      if (token !== this.token) return;
+      await this.prepareNativeTrack(track);
+    }
   }
 
   /** Adds a song to play next. Several adds line up in the order they were added, ahead of the rest. */
@@ -162,9 +213,23 @@ export class Player extends EventTarget {
     clearTimeout(this.retryTimer);
     this.stop();
     if (!track) { if (this.nativeOwned) { this.nativeEl.finish(true); this.nativeOwned = false; } return; }
+    try { await this.#prepareAndroidQueue(token); } catch (e) {
+      if (token === this.token) {
+        this.wantPlay = false;
+        this.emit('message', `Could not prepare the playlist for Android playback: ${e.message || e}`);
+        this.#state();
+      }
+      return;
+    }
+    if (token !== this.token) return;
+    if (window.Capacitor?.getPlatform?.() === 'android' && track.type === 'local' && (!track.device || this.#mustConvert(track))) {
+      try { await this.prepareNativeTrack(track); } catch (e) { if (token === this.token) this.#fail(e); return; }
+      if (token !== this.token) return;
+    }
     // ALAC and AIFF are not understood by the browser engine (or reliably by Android's player): they are played as a converted WAV.
-    const convert = track.type !== 'radio' && this.#mustConvert(track);
-    this.route = track.src && !convert ? pickRoute(track, this.legacy.has(track.id)) : '';
+    const convert = track.type !== 'radio' && this.#mustConvert(track) && !track.nativeUri;
+    const androidNative = window.Capacitor?.getPlatform?.() === 'android' && (track.type === 'radio' || track.type === 'local');
+    this.route = androidNative ? 'native' : track.src && !convert ? pickRoute(track, this.legacy.has(track.id)) : '';
     this.el = this.route === 'native' ? this.nativeEl : track.type === 'local' || convert ? this.localEl : this.remoteEl;
     this.#volume(this.volume * (this.sleepAt ? fadeFactor(this.sleepLeft) : 1));
     this.syncKey = '';
@@ -175,7 +240,9 @@ export class Player extends EventTarget {
     this.#metadata();
     try {
       let src = track.url;
-      if (convert) {
+      if (track.nativeUri) {
+        src = track.nativeUri;
+      } else if (convert) {
         src = await this.#convertedUrl(track, token);
         if (token !== this.token) return;
       } else if (track.src) {
@@ -188,7 +255,7 @@ export class Player extends EventTarget {
         src = this.objectUrl;
       }
       const isHls = track.hls || /\.m3u8(\?|$)/i.test(track.url || '');
-      if (isHls && window.Hls?.isSupported() && !this.el.canPlayType('application/vnd.apple.mpegurl')) {
+      if (this.route !== 'native' && isHls && window.Hls?.isSupported() && !this.el.canPlayType('application/vnd.apple.mpegurl')) {
         this.hls = new window.Hls();
         this.hls.on(window.Hls.Events.ERROR, (_, d) => { if (d.fatal && token === this.token) this.#fail(); });
         this.hls.loadSource(src);
@@ -326,7 +393,10 @@ export class Player extends EventTarget {
     if (!this.order.length) return;
     const n = this.order.length;
     const step = direction < 0 ? -1 : 1;
-    const at = (p) => this.queue[this.order[((p % n) + n) % n]]?.uri;
+    const at = (p) => {
+      const track = this.queue[this.order[((p % n) + n) % n]];
+      return track?.uri || (track?.type === 'radio' ? track.url : '');
+    };
     let pos = -1;
     for (let i = 1; i <= n; i++) if (at(this.pos + step * i) === uri) { pos = (((this.pos + step * i) % n) + n) % n; break; }
     if (pos < 0) return;
@@ -350,35 +420,39 @@ export class Player extends EventTarget {
     clearTimeout(this.syncTimer);
     this.syncTimer = setTimeout(() => {
       const now = this.current;
-      if (this.el !== this.nativeEl || !now?.uri || !this.nativeEl.getAttribute('src')) return;
+      const uriOf = (track) => track?.uri || (track?.type === 'radio' ? track.url : '');
+      const currentUri = uriOf(now);
+      if (this.el !== this.nativeEl || !currentUri || !this.nativeEl.getAttribute('src')) return;
       const n = this.order.length;
       const item = (p) => {
         const t = this.queue[this.order[((p % n) + n) % n]];
-        if (!t?.uri || pickRoute(t, this.legacy.has(t.id)) !== 'native') return null;
-        return { uri: t.uri, title: t.title || '', artist: t.artist || '' };
+        const uri = uriOf(t);
+        const native = t?.type === 'radio' || (window.Capacitor?.getPlatform?.() === 'android' && t?.type === 'local') || pickRoute(t, this.legacy.has(t.id)) === 'native';
+        if (!uri || !native) return null;
+        return { uri, title: t.title || '', artist: t.artist || '' };
       };
-      // What comes after this song (up to 10), and the songs before it, nearest first (up to 5).
+      // Keep the complete native queue available while Android has the screen off.
       const next = [];
       if (this.repeat !== 'one') {
         const span = n + (this.repeat === 'all' ? 1 : 0);
-        for (let i = 1; i < span && next.length < 10; i++) {
+        for (let i = 1; i < span; i++) {
           const it = item(this.pos + i);
           if (!it) break;
           next.push(it);
         }
       }
       const previous = [];
-      for (let i = 1; i < n && previous.length < 5; i++) {
+      for (let i = 1; i < n; i++) {
         const it = item(this.pos - i);
         if (!it) break;
         previous.push(it);
       }
       const loop = this.repeat === 'one' && !this.sleepAfterTrack;
-      const key = `${now.uri}|${loop}|${next.map((x) => x.uri).join(',')}|${previous.map((x) => x.uri).join(',')}`;
+      const key = `${currentUri}|${loop}|${next.map((x) => x.uri).join(',')}|${previous.map((x) => x.uri).join(',')}`;
       if (key === this.syncKey) return;
       this.syncKey = key;
       this.nativeEl.setLoop(loop);
-      this.nativeEl.setWindow(now.uri, next, previous);
+      this.nativeEl.setWindow(currentUri, next, previous);
     }, 200);
   }
 
@@ -439,11 +513,6 @@ export class Player extends EventTarget {
       this.retries++;
       // A damaged spot in the file is stepped over; a file that streams badly is read in full on the last try.
       const at = this.time + (e?.code === 3 ? this.retries * 2 : 0);
-      if (track.src) {
-        // A failure in Android's player switches to the older route at once, for this song and the rest of the session.
-        if (getRoute() === 'auto' && this.route === 'native') { markNativeFailed(); this.legacy.add(track.id); }
-        else if (this.retries === 2) this.legacy.add(track.id);
-      }
       this.emit('message', track.type === 'local' ? `Hiccup, picking up again (${this.retries}/2)` : `Connection problem, retrying (${this.retries}/2)`);
       this.retryTimer = setTimeout(() => this.load(at), (track.type === 'local' ? 250 : 1500) * this.retries);
       return;

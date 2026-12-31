@@ -47,7 +47,9 @@ export function playUrl(track, route) {
 /** Plays the first song of the phone through each route and reports what happened, for finding what goes wrong. */
 export async function selfTest(track, say) {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  for (const route of ['native', 'old']) {
+  // Android local playback must stay on MediaPlayer; the WebView route is not a test fallback there.
+  const routes = android() ? ['native'] : ['file'];
+  for (const route of routes) {
     say(`— ${route === 'native' ? 'Android player' : 'Older route'} —`);
     const url = playUrl(track, route);
     if (route === 'old') {

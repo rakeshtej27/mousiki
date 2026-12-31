@@ -20,9 +20,15 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.Base64;
 import androidx.core.content.ContextCompat;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.util.List;
+import java.util.UUID;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import org.json.JSONObject;
@@ -76,6 +82,8 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
     private double[] gains = new double[5];
     private AudioFocusRequest focusRequest;
     private BroadcastReceiver receiver;
+    private boolean receiverRegistered;
+    private boolean destroyPending;
 
     @Override
     public void load() {
@@ -100,16 +108,24 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
         Context context = getContext();
         if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         else context.registerReceiver(receiver, filter);
+        receiverRegistered = true;
     }
 
     @Override
     protected void handleOnDestroy() {
+        destroyPending = true;
         // The media player and its sleep deadline live here, while PlaybackService keeps the process
         // alive in the foreground. Destroying the Activity must not tear either down during playback.
         // The session callback and notification receiver still need this plugin instance for controls.
-        if (running && player != null && prepared && player.isPlaying()) return;
-        try { getContext().unregisterReceiver(receiver); } catch (RuntimeException ignored) { }
+        if (running && ((player != null && prepared && player.isPlaying()) || sleepAt > 0 || sleepAfter || !upcoming.isEmpty())) return;
+        unregisterReceiver();
         main.post(() -> { releasePlayer(); abandonFocus(); endSession(); });
+    }
+
+    private void unregisterReceiver() {
+        if (!receiverRegistered) return;
+        try { getContext().unregisterReceiver(receiver); } catch (RuntimeException ignored) { }
+        receiverRegistered = false;
     }
 
     /** Runs on the main thread, where the player must be used, and turns any failure into a rejected call. */
@@ -133,6 +149,72 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
             history.clear();
             viaButton = false;
             prepare(new Item(uri, call.getString("title"), call.getString("artist")), call, false, 0);
+        });
+    }
+
+    /** Stores an imported song in app-private files so Android's player can own playback while the screen is locked. */
+    private File localFile(String id, boolean partial) {
+        String name = UUID.nameUUIDFromBytes(id.getBytes(StandardCharsets.UTF_8)).toString();
+        File dir = new File(getContext().getFilesDir(), "mousiki-audio");
+        return new File(dir, name + (partial ? ".part" : ".audio"));
+    }
+
+    @PluginMethod
+    public void beginLocal(final PluginCall call) {
+        onMain(call, () -> {
+            String id = call.getString("id");
+            if (id == null || id.isEmpty()) { call.reject("Missing song id"); return; }
+            File part = localFile(id, true);
+            File dir = part.getParentFile();
+            if (!dir.isDirectory() && !dir.mkdirs()) { call.reject("Could not create local music storage"); return; }
+            if (part.exists() && !part.delete()) { call.reject("Could not replace local music file"); return; }
+            try {
+                if (!part.createNewFile()) { call.reject("Could not create local music file"); return; }
+            } catch (IOException e) { call.reject("Could not create local music file"); return; }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void writeLocal(final PluginCall call) {
+        onMain(call, () -> {
+            String id = call.getString("id");
+            String encoded = call.getString("data");
+            long offset = call.getLong("offset", -1L);
+            if (id == null || encoded == null || offset < 0) { call.reject("Invalid local music chunk"); return; }
+            File part = localFile(id, true);
+            byte[] bytes = Base64.decode(encoded, Base64.DEFAULT);
+            if (!part.isFile() || part.length() != offset) { call.reject("Local music chunks arrived out of order"); return; }
+            try (FileOutputStream out = new FileOutputStream(part, true)) {
+                out.write(bytes);
+            } catch (IOException e) { call.reject("Could not write local music file"); return; }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void finishLocal(final PluginCall call) {
+        onMain(call, () -> {
+            String id = call.getString("id");
+            long size = call.getLong("size", -1L);
+            if (id == null || size < 0) { call.reject("Invalid local music file"); return; }
+            File part = localFile(id, true);
+            File target = localFile(id, false);
+            if (!part.isFile() || part.length() != size) { call.reject("Local music file is incomplete"); return; }
+            if (target.exists() && !target.delete()) { call.reject("Could not replace local music file"); return; }
+            if (!part.renameTo(target)) { call.reject("Could not save local music file"); return; }
+            JSObject result = new JSObject();
+            result.put("uri", target.toURI().toString());
+            call.resolve(result);
+        });
+    }
+
+    @PluginMethod
+    public void removeLocal(final PluginCall call) {
+        onMain(call, () -> {
+            String id = call.getString("id");
+            if (id != null) { localFile(id, true).delete(); localFile(id, false).delete(); }
+            call.resolve();
         });
     }
 
@@ -184,7 +266,10 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
         mp.setOnCompletionListener(m -> {
             if (mine != generation) return;
             if (sleepAfter) { // the sleep timer was set to stop after this song
+                upcoming.clear();
+                history.clear();
                 cancelSleep();
+                updateSession();
                 notifyListeners("sleepstop", new JSObject());
                 return;
             }
@@ -589,6 +674,7 @@ public class NativePlayerPlugin extends Plugin implements AudioManager.OnAudioFo
         running = false;
         try { getContext().stopService(new Intent(getContext(), PlaybackService.class)); } catch (RuntimeException ignored) { }
         if (session != null) { session.setActive(false); session.release(); session = null; PlaybackService.session = null; }
+        if (destroyPending) unregisterReceiver();
     }
 
     private void pausePlayer() {
