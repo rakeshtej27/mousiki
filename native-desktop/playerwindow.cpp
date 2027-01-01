@@ -11,6 +11,7 @@
 #include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QMenu>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -178,7 +179,7 @@ void PlayerWindow::buildUi()
     labelsBox->addWidget(nowTitle); labelsBox->addWidget(nowArtist); meta->addLayout(labelsBox, 1);
     timerStatus = new QLabel("Sleep timer off"); meta->addWidget(timerStatus);
     auto *timerMenuButton = button("Sleep timer"); meta->addWidget(timerMenuButton);
-    connect(timerMenuButton, &QPushButton::clicked, this, [this] {
+    connect(timerMenuButton, &QPushButton::clicked, this, [this, timerMenuButton] {
         QMenu menu(this);
         for (int minutes : {5, 10, 15, 30, 45, 60, 90, 120, 240})
             connect(menu.addAction(QString("Stop in %1 minutes").arg(minutes)), &QAction::triggered, this, [this, minutes] { setSleepMinutes(minutes); });
