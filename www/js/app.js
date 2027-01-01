@@ -261,14 +261,14 @@ function mergeDevice(found) {
 }
 
 let lastScan = 0;
-async function scan({ ask = false, announce = false } = {}) {
+async function scan({ ask = false, announce = false, choose = false } = {}) {
   if (!canScan() || state.scanning) return;
   state.scanning = true;
   lastScan = Date.now();
   const typing = () => document.activeElement?.id === 'search';
   if (state.tab === 'library' && !typing()) render();
   try {
-    const found = await scanDevice({ ask, thumbnail });
+    const found = await scanDevice({ ask, thumbnail, choose });
     state.denied = false;
     mergeDevice(found);
     await db.set('deviceTracks', found);
@@ -276,7 +276,7 @@ async function scan({ ask = false, announce = false } = {}) {
   } catch (e) {
     state.denied = e?.code === 'DENIED';
     if (state.denied) mergeDevice([]);
-    if (announce) toast(state.denied ? 'Allow music access in your phone’s app settings' : 'The scan did not finish');
+    if (announce) toast(state.denied ? 'Allow music access in your phone’s app settings' : e?.message || 'The scan did not finish');
   } finally {
     state.scanning = false;
     if ((state.tab === 'library' && !typing()) || state.tab === 'settings') render();
@@ -318,11 +318,14 @@ function libraryView() {
     results.replaceChildren(rows.length ? trackList(rows.slice(0, state.limit), removeButton) : h('p', { className: 'muted' }, 'No matches'));
     if (rows.length > state.limit) results.append(button('Show more', () => { state.limit += 200; draw(); }));
   };
-  const scanButton = (cls) => button(state.scanning ? 'Scanning…' : 'Scan device', () => scan({ ask: true, announce: true }), cls, 'discover');
+  const desktop = !!window.mousikiDesktop;
+  const scanButton = (cls) => button(state.scanning ? 'Scanning…' : desktop ? 'Add folders' : 'Scan device',
+    () => scan({ ask: true, choose: desktop, announce: true }), cls, 'discover');
   if (!sorted.length) {
-    const text = state.scanning ? 'Looking for music on this device…'
+    const text = state.scanning ? desktop ? 'Looking for music in your folders…' : 'Looking for music on this device…'
       : state.denied ? 'Allow music access to list the songs on this device.'
-      : canScan() ? 'No songs found on this device yet.' : 'Add songs from this device. They stay private and play offline.';
+      : canScan() ? desktop ? 'Choose folders to scan for music on this PC.' : 'No songs found on this device yet.'
+        : 'Add songs from this device. They stay private and play offline.';
     return [h('h1', {}, 'Your music'), h('div', { className: 'welcome' }, empty(state.scanning ? 'Scanning' : 'Nothing here yet', text,
       canScan() && scanButton('primary'), button('Add music', pickFiles, canScan() ? '' : 'primary', 'plus'), button('Try radio', () => go('radio'), '', 'radio')))];
   }
@@ -640,12 +643,13 @@ function settingsView() {
         h('button', { type: 'button', className: 'chip', 'aria-pressed': String(gains.every((g, i) => g === player.gains[i])),
           onclick: () => { player.setEq(true, gains); render(); } }, name))),
       ...eqRows, button('Reset', () => { player.setEq(player.eqOn, BANDS.map(() => 0)); render(); })),
-    canScan() && section('Music on this device',
+    canScan() && section(window.mousikiDesktop ? 'Music on this PC' : 'Music on this device',
       h('label', { className: 'switch' }, 'Scan automatically', h('input', { type: 'checkbox', checked: state.autoScan,
         onchange: (e) => { state.autoScan = e.target.checked; db.set('autoScan', state.autoScan); if (state.autoScan) scan({ ask: true }); } })),
-      h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'),
+      h('div', { className: 'row-actions' }, window.mousikiDesktop && button('Add folders', () => scan({ choose: true, announce: true }), 'primary'),
+        button('Scan now', () => scan({ ask: true, announce: true }), window.mousikiDesktop ? '' : 'primary'),
         state.hidden.length > 0 && button(`Show ${state.hidden.length} hidden`, async () => { state.hidden = []; await db.set('hidden', []); await scan({ announce: true }); })),
-      h('p', { className: 'muted' }, window.mousikiDesktop ? 'Looks in your Music folder.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
+      h('p', { className: 'muted' }, window.mousikiDesktop ? 'Scans your Music folder and any folders you add.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
     section('Radio', state.hiddenRadio.length
       ? h('div', { className: 'row-actions' }, button(`Show ${state.hiddenRadio.length} hidden ${state.hiddenRadio.length === 1 ? 'station' : 'stations'}`, async () => { state.hiddenRadio = []; await db.set('hiddenRadio', []); render(); }))
       : h('p', { className: 'muted' }, 'Hide a station from its ⋯ menu in Radio. Hidden stations are listed here.')),

@@ -24,27 +24,59 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: windows-latest, cmd: 'npm run dist:win' }
-          - { os: ubuntu-latest, cmd: 'npm run dist:linux' }
-          - { os: macos-latest, cmd: 'npm run dist:mac -- --x64 --arm64' }
+        os: [windows-latest, ubuntu-22.04, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with: { node-version: 24, cache: npm }
-      - run: npm ci
-      - run: ${{ matrix.cmd }}
-        env: { CSC_IDENTITY_AUTO_DISCOVERY: 'false' }
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          modules: qtmultimedia
+          cache: true
+      - name: Configure native desktop app
+        run: cmake -S native-desktop -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/package
+      - name: Build native desktop app
+        run: cmake --build build --config Release --parallel
+      - name: Install native desktop app
+        run: cmake --install build --config Release
+      - name: Bundle Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          windeployqt --release --no-translations package/bin/mousiki.exe
+          Compress-Archive -Path package/bin/* -DestinationPath mousiki-windows.zip
+      - name: Bundle macOS app
+        if: runner.os == 'macOS'
+        run: |
+          macdeployqt package/mousiki.app -dmg
+          mv package/mousiki.dmg mousiki-macos.dmg
+      - name: Bundle Linux app
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf libfuse2
+          mkdir -p AppDir/usr
+          cp -a package/. AppDir/usr/
+          cp build/icon.png AppDir/mousiki.png
+          mkdir -p AppDir/usr/share/applications
+          cat > AppDir/usr/share/applications/mousiki.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=mousiki
+          Exec=mousiki
+          Icon=mousiki
+          Categories=AudioVideo;Player;
+          Terminal=false
+          EOF
+          curl -L https://github.com/probonopd/linuxdeployqt/releases/download/continuous/linuxdeployqt-continuous-x86_64.AppImage -o linuxdeployqt.AppImage
+          chmod +x linuxdeployqt.AppImage
+          ./linuxdeployqt.AppImage AppDir/usr/share/applications/mousiki.desktop -appimage -no-translations
+          mv mousiki-*-x86_64.AppImage mousiki-linux.AppImage
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.os }}
-          path: |
-            dist/*.exe
-            dist/*.zip
-            dist/*.AppImage
-            dist/*.deb
-            dist/*.dmg
+          path: mousiki-*
           if-no-files-found: error
 
   android:   # one APK for phones, tablets and Android TV / Google TV
@@ -103,3 +135,4 @@ jobs:
         with: { path: files, merge-multiple: true }
       - uses: softprops/action-gh-release@v3
         with: { files: files/*, generate_release_notes: true, fail_on_unmatched_files: true }
+
