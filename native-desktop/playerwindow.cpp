@@ -1144,9 +1144,10 @@ void PlayerWindow::updateMiniPlayerUi()
     if (miniTitle && nowTitle) miniTitle->setText(nowTitle->text());
     if (miniArtist && nowArtist) miniArtist->setText(nowArtist->text());
     if (miniSeek) {
-        miniSeek->setRange(0, static_cast<int>(qBound<qint64>(0, duration, std::numeric_limits<int>::max())));
+        const qint64 maxSliderValue = static_cast<qint64>(std::numeric_limits<int>::max());
+        miniSeek->setRange(0, static_cast<int>(qBound<qint64>(qint64(0), duration, maxSliderValue)));
         miniSeek->setEnabled(duration > 0);
-        if (!miniSeek->isSliderDown()) miniSeek->setValue(static_cast<int>(qBound<qint64>(0, position, std::numeric_limits<int>::max())));
+        if (!miniSeek->isSliderDown()) miniSeek->setValue(static_cast<int>(qBound<qint64>(qint64(0), position, maxSliderValue)));
     }
     if (miniPosition) miniPosition->setText(formatPlaybackTime(position));
     if (miniDuration) miniDuration->setText(formatPlaybackTime(duration));
