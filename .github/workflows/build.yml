@@ -72,7 +72,7 @@ jobs:
           curl -L https://github.com/probonopd/linuxdeployqt/releases/download/continuous/linuxdeployqt-continuous-x86_64.AppImage -o linuxdeployqt.AppImage
           chmod +x linuxdeployqt.AppImage
           ./linuxdeployqt.AppImage AppDir/usr/share/applications/mousiki.desktop -appimage -no-translations
-          mv mousiki-x86_64.AppImage mousiki-linux.AppImage
+          mv mousiki-*-x86_64.AppImage mousiki-linux.AppImage
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.os }}
