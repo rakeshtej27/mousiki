@@ -5,6 +5,7 @@
 #include <QAudioOutput>
 #include <QTimer>
 #include <QNetworkAccessManager>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QSet>
 #include <QHash>
@@ -18,6 +19,7 @@ class QLineEdit;
 class QStackedWidget;
 class QPushButton;
 class QCloseEvent;
+class QComboBox;
 
 class PlayerWindow final : public QMainWindow {
     Q_OBJECT
@@ -39,15 +41,20 @@ private:
     QListWidget *favorites;
     QListWidget *playlists;
     QStackedWidget *pages;
+    QComboBox *scannedTracks;
+    QLabel *scanStatus;
+    QLabel *scannedPath;
     QLabel *nowTitle;
     QLabel *nowArtist;
     QLabel *timerStatus;
     QSlider *seek;
     QSlider *volume;
     QLineEdit *radioSearch;
+    QFutureWatcher<QStringList> *scanWatcher;
     QSet<QString> favoritePaths;
     QHash<QString, QStringList> playlistPaths;
     QVector<Track> queue;
+    QVector<Track> libraryTracks;
     QStringList folders;
     QString currentPage = "Library";
     QStringList currentSources;
@@ -64,7 +71,9 @@ private:
     QWidget *buildLibraryPage();
     QWidget *buildRadioPage();
     QWidget *buildFavoritesPage();
+    QWidget *buildSettingsPage();
     void scanLibrary();
+    void refreshScannedTracks();
     void addFiles(const QStringList &paths, bool playFirst = false);
     void refreshTracks();
     void refreshFavorites();
