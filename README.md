@@ -28,7 +28,7 @@ Not supported: Apple TV, and native Samsung (Tizen) or LG (webOS) packages.
 ## Good to know
 
 - Android imported songs are copied into app storage and Android also keeps a native playback copy so local songs can keep playing with the screen locked. Desktop playback reads local folders directly.
-- On PC, the library scans the Music folder and any extra folders you add from the app. Audio files are read from those local folders; they are not uploaded.
+- On PC, the native desktop app scans mounted drives and any extra folders you add. It skips operating-system folders, continues through unreadable directories, and lists each song's full local path in Settings. Audio files stay on disk.
 - Windows, macOS, and Linux use a native Qt desktop app with native file dialogs and local audio playback. The desktop packages do not bundle Chromium or an HTML app shell.
 - Only https radio streams are listed, because phones and browsers block plain http.
 - The equalizer routes audio through Web Audio; on some phones this can affect background playback. Leave it off if so.
