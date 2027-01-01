@@ -1,0 +1,83 @@
+#pragma once
+
+#include <QMainWindow>
+#include <QMediaPlayer>
+#include <QAudioOutput>
+#include <QTimer>
+#include <QNetworkAccessManager>
+#include <QJsonArray>
+#include <QSet>
+
+class QListWidget;
+class QLabel;
+class QSlider;
+class QLineEdit;
+class QStackedWidget;
+class QPushButton;
+class QCloseEvent;
+
+class PlayerWindow final : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit PlayerWindow(QWidget *parent = nullptr);
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+
+private:
+    struct Track { QString path; QString title; QString artist; bool radio = false; };
+    QMediaPlayer *player;
+    QAudioOutput *audio;
+    QTimer *sleepTimer;
+    QTimer *fadeTimer;
+    QNetworkAccessManager *network;
+    QListWidget *songs;
+    QListWidget *radioStations;
+    QListWidget *favorites;
+    QListWidget *playlists;
+    QStackedWidget *pages;
+    QLabel *nowTitle;
+    QLabel *nowArtist;
+    QLabel *timerStatus;
+    QSlider *seek;
+    QSlider *volume;
+    QLineEdit *radioSearch;
+    QSet<QString> favoritePaths;
+    QHash<QString, QStringList> playlistPaths;
+    QVector<Track> queue;
+    QStringList folders;
+    QString currentPage = "Library";
+    QStringList currentSources;
+    bool updatingSeek = false;
+    bool fadeOut = false;
+    int songIndex = -1;
+    int repeatMode = 0;
+    qint64 sleepDeadline = 0;
+    qint64 fadeStarted = 0;
+    int fadeDuration = 0;
+    QStringList timerSongIds;
+
+    void buildUi();
+    QWidget *buildLibraryPage();
+    QWidget *buildRadioPage();
+    QWidget *buildFavoritesPage();
+    void scanLibrary();
+    void addFiles(const QStringList &paths, bool playFirst = false);
+    void refreshTracks();
+    void refreshFavorites();
+    void refreshPlaylists();
+    void playIndex(int index);
+    void playCurrent();
+    void updatePlaybackUi();
+    void updateSleepUi();
+    void setSleepMinutes(int minutes);
+    void setSleepAfterTrack();
+    void stopForTimer();
+    void playNext();
+    void toggleFavorite(const Track &track);
+    void createPlaylist();
+    void addCurrentToPlaylist();
+    QString trackKey(const Track &track) const;
+    static QString displayName(const QString &path);
+};
+
