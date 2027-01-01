@@ -17,6 +17,7 @@
 #include <QUrlQuery>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMediaMetaData>
 #include <QPushButton>
 #include <QSlider>
 #include <QSplitter>
@@ -26,6 +27,7 @@
 #include <QVBoxLayout>
 #include <QUrl>
 #include <QSettings>
+#include <QStatusBar>
 #include <algorithm>
 
 namespace {
