@@ -13,6 +13,9 @@ qt_add_executable(mousiki
     playerwindow.h
 )
 target_link_libraries(mousiki PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network Qt6::Concurrent)
+if(WIN32)
+    target_link_libraries(mousiki PRIVATE ole32 uuid)
+endif()
 set_target_properties(mousiki PROPERTIES
     WIN32_EXECUTABLE TRUE
     MACOSX_BUNDLE TRUE
