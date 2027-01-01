@@ -106,7 +106,7 @@ test('Android songs become playable local tracks', () => {
 });
 
 test('desktop scan finds music and serves byte ranges only for scanned files', async () => {
-  const library = createRequire(import.meta.url)('../scripts/local-library.js');
+  const library = createRequire(import.meta.url)('../electron/library.js');
   const dir = mkdtempSync(join(tmpdir(), 'mk-music-'));
   mkdirSync(join(dir, 'album'));
   const bytes = Buffer.alloc(40000, 1);
@@ -249,4 +249,3 @@ test('ALAC and AIFF count as lossless by name, including a format found by readi
   assert.ok(!isLossless({ id: 'local:Song.m4a:5' }));
   assert.equal(qualityText({ id: 'local:Song.m4a:5', format: 'alac' }), 'ALAC');
 });
-
