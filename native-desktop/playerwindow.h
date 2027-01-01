@@ -7,6 +7,9 @@
 #include <QNetworkAccessManager>
 #include <QJsonArray>
 #include <QSet>
+#include <QHash>
+#include <QVector>
+#include <QStringList>
 
 class QListWidget;
 class QLabel;
