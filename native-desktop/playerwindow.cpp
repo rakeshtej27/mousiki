@@ -7,15 +7,20 @@
 #include <QDirIterator>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QIcon>
+#include <QLineEdit>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QMenu>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPainter>
+#include <QPixmap>
 #include <QSignalBlocker>
 #include <QUrlQuery>
 #include <QListWidget>
@@ -28,8 +33,12 @@
 #include <QTableWidget>
 #include <QTextBrowser>
 #include <QVBoxLayout>
+#include <QGroupBox>
+#include <QScrollArea>
 #include <QUrl>
 #include <QSettings>
+#include <QStandardItemModel>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QStorageInfo>
 #include <QtConcurrent/QtConcurrentRun>
@@ -98,6 +107,7 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     : QMainWindow(parent), player(new QMediaPlayer(this)), audio(new QAudioOutput(this)),
       sleepTimer(new QTimer(this)), fadeTimer(new QTimer(this)), network(new QNetworkAccessManager(this)),
       songs(nullptr), radioStations(nullptr), favorites(nullptr), playlists(nullptr), pages(nullptr),
+      scanLocations(nullptr),
       scannedTracks(nullptr), scanStatus(nullptr), scannedPath(nullptr),
       nowTitle(nullptr), nowArtist(nullptr), timerStatus(nullptr), seek(nullptr), volume(nullptr), radioSearch(nullptr),
       scanWatcher(new QFutureWatcher<QStringList>(this))
@@ -162,7 +172,25 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     });
 
     QSettings settings;
-    folders = settings.value("library/folders", QStringList{QDir::home().filePath("Music")}).toStringList();
+    themeName = settings.value("appearance/theme", "plum").toString();
+    autoScan = settings.value("library/autoScan", true).toBool();
+    folders = settings.value("library/folders").toStringList();
+    scanRoots = settings.value("library/selectedRoots").toStringList();
+    if (!settings.contains("library/selectedRoots")) {
+        for (const auto location : {QStandardPaths::MusicLocation, QStandardPaths::DownloadLocation,
+                                    QStandardPaths::DocumentsLocation, QStandardPaths::DesktopLocation}) {
+            const QString path = QStandardPaths::writableLocation(location);
+            if (QFileInfo(path).isDir()) scanRoots << QDir::cleanPath(path);
+        }
+        scanRoots.append(folders);
+        scanRoots.removeDuplicates();
+        settings.setValue("library/selectedRoots", scanRoots);
+    }
+    eqEnabled = settings.value("equalizer/enabled", false).toBool();
+    eqPresetName = settings.value("equalizer/preset", "Flat").toString();
+    eqGains.clear();
+    for (const QVariant &gain : settings.value("equalizer/gains").toList()) eqGains.push_back(gain.toDouble());
+    if (eqGains.size() != 5) eqGains = QVector<double>(5, 0.0);
     for (const QString &path : settings.value("favorites").toStringList()) favoritePaths.insert(path);
     const auto rawPlaylists = settings.value("playlists").toJsonObject();
     for (auto it = rawPlaylists.begin(); it != rawPlaylists.end(); ++it) {
@@ -172,7 +200,7 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     }
 
     buildUi();
-    scanLibrary();
+    if (autoScan) scanLibrary();
 }
 
 void PlayerWindow::buildUi()
@@ -180,30 +208,25 @@ void PlayerWindow::buildUi()
     setWindowTitle("mousiki");
     resize(1120, 760);
     setMinimumSize(720, 520);
-    setStyleSheet(R"(
-        QMainWindow, QWidget { background: #101512; color: #edf3ef; font-size: 14px; }
-        QLabel#brand { color: #a8edbd; font-size: 22px; font-weight: 700; padding: 8px 4px; }
-        QPushButton { background: #202a23; border: 1px solid #35453a; border-radius: 8px; padding: 9px 13px; }
-        QPushButton:hover { background: #293a2e; border-color: #77bc8b; }
-        QPushButton:checked { background: #254b32; border-color: #8ddb9f; }
-        QLineEdit, QListWidget, QTableWidget { background: #171e19; border: 1px solid #303b33; border-radius: 7px; padding: 7px; }
-        QTableWidget { gridline-color: #28332b; }
-        QHeaderView::section { background: #1b241e; border: none; padding: 7px; color: #bac8bd; }
-        QSlider::groove:horizontal { height: 5px; background: #39463d; border-radius: 3px; }
-        QSlider::sub-page:horizontal { background: #86d69a; border-radius: 3px; }
-        QSlider::handle:horizontal { width: 13px; margin: -5px 0; background: #b2f1bf; border-radius: 6px; }
-        QStatusBar { color: #a9b8ac; }
-    )");
-
     auto *root = new QWidget(this);
+    root->setObjectName("appRoot");
     auto *outer = new QVBoxLayout(root);
-    outer->setContentsMargins(18, 14, 18, 12);
+    outer->setContentsMargins(16, 14, 16, 12);
+    outer->setSpacing(12);
     auto *main = new QHBoxLayout;
-    auto *nav = new QVBoxLayout;
+    main->setSpacing(14);
+    auto *navPanel = new QFrame;
+    navPanel->setObjectName("navigation");
+    navPanel->setFixedWidth(200);
+    auto *nav = new QVBoxLayout(navPanel);
+    nav->setContentsMargins(12, 14, 12, 14);
+    nav->setSpacing(6);
     auto *brand = new QLabel("mousikí"); brand->setObjectName("brand"); nav->addWidget(brand);
-    const QStringList labels = {"Library", "Radio", "Favorites", "Settings"};
+    const QStringList labels = {"♫   Library", "▣   Radio", "♡   Favorites", "⚙   Settings"};
     for (int i = 0; i < labels.size(); ++i) {
         auto *b = button(labels[i]); b->setCheckable(true); if (i == 0) b->setChecked(true);
+        b->setObjectName("navButton");
+        b->setMinimumHeight(44);
         nav->addWidget(b);
         connect(b, &QPushButton::clicked, this, [this, i, labels, b] {
             currentPage = labels[i];
@@ -216,8 +239,11 @@ void PlayerWindow::buildUi()
     connect(addFolders, &QPushButton::clicked, this, [this] {
         const QString picked = QFileDialog::getExistingDirectory(this, "Add a music folder", QDir::homePath());
         if (picked.isEmpty()) return;
-        if (!folders.contains(picked)) folders << picked;
-        QSettings().setValue("library/folders", folders);
+        const QString clean = QDir::cleanPath(QFileInfo(picked).absoluteFilePath());
+        if (!folders.contains(clean)) folders << clean;
+        if (!scanRoots.contains(clean)) scanRoots << clean;
+        refreshScanLocations();
+        saveScanLocations();
         scanLibrary();
     });
     auto *addFilesButton = button("Import music files"); nav->addWidget(addFilesButton);
@@ -226,7 +252,7 @@ void PlayerWindow::buildUi()
             "Audio files (*.mp3 *.m4a *.aac *.flac *.ogg *.opus *.wav *.aif *.aiff *.alac *.mp4 *.wma)");
         addFiles(files, queue.isEmpty());
     });
-    main->addLayout(nav, 0);
+    main->addWidget(navPanel, 0);
 
     pages = new QStackedWidget;
     pages->addWidget(buildLibraryPage());
@@ -236,11 +262,15 @@ void PlayerWindow::buildUi()
     main->addWidget(pages, 1);
     outer->addLayout(main, 1);
 
-    auto *bar = new QVBoxLayout;
+    auto *playerPanel = new QFrame;
+    playerPanel->setObjectName("playerbar");
+    auto *bar = new QVBoxLayout(playerPanel);
+    bar->setContentsMargins(14, 10, 14, 10);
+    bar->setSpacing(7);
     auto *meta = new QHBoxLayout;
     auto *labelsBox = new QVBoxLayout;
     nowTitle = new QLabel("Nothing playing"); nowTitle->setStyleSheet("font-size: 16px; font-weight: 600;");
-    nowArtist = new QLabel("Choose a song or radio station"); nowArtist->setStyleSheet("color: #a9b8ac;");
+    nowArtist = new QLabel("Choose a song or radio station"); nowArtist->setObjectName("mutedLabel");
     labelsBox->addWidget(nowTitle); labelsBox->addWidget(nowArtist); meta->addLayout(labelsBox, 1);
     timerStatus = new QLabel("Sleep timer off"); meta->addWidget(timerStatus);
     auto *timerMenuButton = button("Sleep timer"); meta->addWidget(timerMenuButton);
@@ -256,16 +286,20 @@ void PlayerWindow::buildUi()
     seek = new QSlider(Qt::Horizontal); seek->setRange(0, 0); seek->setEnabled(false); bar->addWidget(seek);
     connect(seek, &QSlider::sliderMoved, this, [this](int value) { player->setPosition(value); });
     auto *controls = new QHBoxLayout;
-    auto *previous = button("Previous"); auto *play = button("Play / Pause"); auto *next = button("Next");
-    auto *repeat = button("Repeat off"); auto *fav = button("♥ Favorite");
+    auto *previous = button("⏮"); previous->setObjectName("transportButton"); previous->setAccessibleName("Previous track");
+    auto *play = button("▶"); play->setObjectName("playButton"); play->setAccessibleName("Play or pause");
+    auto *next = button("⏭"); next->setObjectName("transportButton"); next->setAccessibleName("Next track");
+    auto *repeat = button("↻"); repeat->setObjectName("transportButton"); repeat->setCheckable(true); repeat->setToolTip("Repeat off");
+    auto *fav = button("♡"); fav->setObjectName("transportButton"); fav->setAccessibleName("Favorite current track");
     controls->addWidget(previous); controls->addWidget(play); controls->addWidget(next); controls->addWidget(repeat); controls->addWidget(fav); controls->addStretch();
     volume = new QSlider(Qt::Horizontal); volume->setRange(0, 100); volume->setValue(80); volume->setFixedWidth(130); controls->addWidget(new QLabel("Volume")); controls->addWidget(volume);
-    bar->addLayout(controls); outer->addLayout(bar);
+    bar->addLayout(controls); outer->addWidget(playerPanel);
     setCentralWidget(root);
+    applyTheme(themeName);
     connect(previous, &QPushButton::clicked, this, [this] { playIndex(qMax(0, songIndex - 1)); });
     connect(play, &QPushButton::clicked, player, [this] { if (player->playbackState() == QMediaPlayer::PlayingState) player->pause(); else playCurrent(); });
     connect(next, &QPushButton::clicked, this, &PlayerWindow::playNext);
-    connect(repeat, &QPushButton::clicked, this, [this, repeat] { repeatMode = (repeatMode + 1) % 3; repeat->setText(QStringList{"Repeat off", "Repeat all", "Repeat one"}[repeatMode]); });
+    connect(repeat, &QPushButton::clicked, this, [this, repeat] { repeatMode = (repeatMode + 1) % 3; repeat->setToolTip(QStringList{"Repeat off", "Repeat all", "Repeat one"}[repeatMode]); repeat->setChecked(repeatMode != 0); });
     connect(fav, &QPushButton::clicked, this, [this] { if (songIndex >= 0 && songIndex < queue.size()) toggleFavorite(queue[songIndex]); });
     connect(volume, &QSlider::valueChanged, this, [this](int value) { if (!fadeOut) audio->setVolume(value / 100.0f); });
     statusBar()->showMessage("Local music stays on this computer.");
@@ -336,39 +370,282 @@ QWidget *PlayerWindow::buildFavoritesPage()
 QWidget *PlayerWindow::buildSettingsPage()
 {
     auto *page = new QWidget;
+    page->setObjectName("settingsPage");
     auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(16, 14, 16, 14);
+    layout->setSpacing(12);
     auto *heading = new QLabel("Settings");
     heading->setStyleSheet("font-size: 24px; font-weight: 600;");
     layout->addWidget(heading);
 
-    auto *scanButton = button("Scan all mounted drives");
-    layout->addWidget(scanButton, 0, Qt::AlignLeft);
-    connect(scanButton, &QPushButton::clicked, this, &PlayerWindow::scanLibrary);
+    auto *themeGroup = new QGroupBox("Theme");
+    auto *themeLayout = new QHBoxLayout(themeGroup);
+    themeLayout->addWidget(new QLabel("App colors"));
+    themeSelect = new QComboBox;
+    const auto addTheme = [this](const QString &name, const QString &id, const QColor &color) {
+        QPixmap swatch(18, 18);
+        swatch.fill(Qt::transparent);
+        QPainter painter(&swatch);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(color);
+        painter.drawEllipse(1, 1, 16, 16);
+        themeSelect->addItem(QIcon(swatch), name, id);
+    };
+    addTheme("Moss", "moss", QColor("#86c9a2"));
+    addTheme("Onyx", "onyx", QColor("#9fd6b4"));
+    addTheme("Tide", "tide", QColor("#8fbbe0"));
+    addTheme("Ember", "ember", QColor("#dfaa73"));
+    addTheme("Plum", "plum", QColor("#8995d0"));
+    addTheme("Paper", "paper", QColor("#23684a"));
+    const int themeIndex = themeSelect->findData(themeName);
+    themeSelect->setCurrentIndex(themeIndex >= 0 ? themeIndex : themeSelect->findData("plum"));
+    themeLayout->addWidget(themeSelect, 1);
+    layout->addWidget(themeGroup);
+    connect(themeSelect, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        if (index >= 0) applyTheme(themeSelect->itemData(index).toString());
+    });
 
-    scanStatus = new QLabel("Scanning has not started yet.");
+    auto *eqGroup = new QGroupBox("Equalizer");
+    auto *eqLayout = new QVBoxLayout(eqGroup);
+    eqLayout->setContentsMargins(18, 24, 18, 16);
+    auto *powerRow = new QHBoxLayout;
+    auto *eqPowerLabel = new QLabel("On (your own files)");
+    powerRow->addWidget(eqPowerLabel);
+    powerRow->addStretch();
+    auto *eqToggle = new QSlider(Qt::Horizontal);
+    eqToggle->setObjectName("eqToggle");
+    eqToggle->setRange(0, 1);
+    eqToggle->setValue(eqEnabled ? 1 : 0);
+    eqToggle->setFixedSize(48, 28);
+    eqToggle->setAccessibleName("Equalizer for local files");
+    powerRow->addWidget(eqToggle);
+    eqLayout->addLayout(powerRow);
+
+    const QStringList presets = {"Flat", "Bass boost", "Treble boost", "Vocal", "Rock", "Pop", "Jazz", "Classical", "Electronic", "Hip hop"};
+    auto *presetStrip = new QScrollArea;
+    presetStrip->setWidgetResizable(false);
+    presetStrip->setFrameShape(QFrame::NoFrame);
+    presetStrip->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    presetStrip->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    presetStrip->setFixedHeight(48);
+    auto *presetWidget = new QWidget;
+    auto *presetLayout = new QHBoxLayout(presetWidget);
+    presetLayout->setContentsMargins(2, 2, 2, 4);
+    presetLayout->setSpacing(8);
+    eqPresetButtons.clear();
+    for (const QString &preset : presets) {
+        auto *presetButton = button(preset);
+        presetButton->setObjectName("eqPreset");
+        presetButton->setCheckable(true);
+        presetButton->setChecked(eqPresetName == preset);
+        presetLayout->addWidget(presetButton);
+        eqPresetButtons.push_back(presetButton);
+        connect(presetButton, &QPushButton::clicked, this, [this, preset] { applyEqPreset(preset); });
+    }
+    presetStrip->setWidget(presetWidget);
+    eqLayout->addWidget(presetStrip);
+
+    const QStringList bandLabels = {"60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz"};
+    auto *bands = new QVBoxLayout;
+    bands->setSpacing(10);
+    eqSliders.clear();
+    eqGainLabels.clear();
+    for (int i = 0; i < bandLabels.size(); ++i) {
+        auto *band = new QHBoxLayout;
+        auto *name = new QLabel(bandLabels[i]);
+        name->setMinimumWidth(62);
+        name->setObjectName("mutedLabel");
+        auto *slider = new QSlider(Qt::Horizontal);
+        slider->setRange(-12, 12);
+        slider->setValue(qRound(eqGains[i]));
+        auto *value = new QLabel(QString::number(qRound(eqGains[i])) + " dB");
+        value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        value->setMinimumWidth(48);
+        value->setObjectName("mutedLabel");
+        eqSliders.push_back(slider);
+        eqGainLabels.push_back(value);
+        band->addWidget(name);
+        band->addWidget(slider, 1);
+        band->addWidget(value);
+        bands->addLayout(band);
+        connect(slider, &QSlider::valueChanged, this, [this, value, i](int gain) {
+            eqGains[i] = gain;
+            value->setText(QString::number(gain) + " dB");
+            eqPresetName = "Custom";
+            for (auto *presetButton : eqPresetButtons) presetButton->setChecked(false);
+            QSettings().setValue("equalizer/preset", "Custom");
+            QVariantList saved; for (double g : eqGains) saved << g;
+            QSettings().setValue("equalizer/gains", saved);
+        });
+    }
+    eqLayout->addLayout(bands);
+    auto *reset = button("Reset");
+    reset->setObjectName("eqReset");
+    eqLayout->addWidget(reset, 0, Qt::AlignLeft);
+    layout->addWidget(eqGroup);
+
+    connect(eqToggle, &QSlider::valueChanged, this, [this](int value) {
+        eqEnabled = value != 0;
+        QSettings().setValue("equalizer/enabled", eqEnabled);
+    });
+    connect(reset, &QPushButton::clicked, this, [this] { applyEqPreset("Flat"); });
+
+    auto *scanGroup = new QGroupBox("Music on this PC");
+    auto *scanLayout = new QVBoxLayout(scanGroup);
+    auto *autoRow = new QHBoxLayout;
+    autoRow->addWidget(new QLabel("Scan automatically"));
+    autoRow->addStretch();
+    auto *autoToggle = new QSlider(Qt::Horizontal);
+    autoToggle->setObjectName("eqToggle");
+    autoToggle->setAccessibleName("Scan automatically");
+    autoToggle->setRange(0, 1);
+    autoToggle->setValue(autoScan ? 1 : 0);
+    autoToggle->setFixedSize(48, 28);
+    autoRow->addWidget(autoToggle);
+    scanLayout->addLayout(autoRow);
+    auto *scanButton = button("Scan now");
+    scanLayout->addWidget(scanButton, 0, Qt::AlignLeft);
+    auto *locationRow = new QHBoxLayout;
+    locationRow->addWidget(new QLabel("Looks in"));
+    scanLocations = new QComboBox;
+    scanLocations->setEditable(true);
+    scanLocations->lineEdit()->setReadOnly(true);
+    scanLocations->setInsertPolicy(QComboBox::NoInsert);
+    scanLocations->setMaxVisibleItems(12);
+    scanLocations->setMinimumWidth(420);
+    locationRow->addWidget(scanLocations, 1);
+    auto *addFolder = button("Add folder…");
+    locationRow->addWidget(addFolder);
+    scanLayout->addLayout(locationRow);
+    scanStatus = new QLabel(autoScan ? "Scanning has not started yet." : "Automatic scanning is off.");
+    scanStatus->setObjectName("mutedLabel");
     scanStatus->setWordWrap(true);
-    layout->addWidget(scanStatus);
-
-    auto *label = new QLabel("Scanned song and file location");
-    layout->addWidget(label);
+    scanLayout->addWidget(scanStatus);
+    scanLayout->addWidget(new QLabel("Scanned song and file location"));
     scannedTracks = new QComboBox;
-    scannedTracks->setMinimumWidth(480);
     scannedTracks->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     scannedTracks->setMinimumContentsLength(45);
-    layout->addWidget(scannedTracks);
-
+    scanLayout->addWidget(scannedTracks);
     scannedPath = new QLabel("The full file path appears here after a scan.");
+    scannedPath->setObjectName("mutedLabel");
     scannedPath->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     scannedPath->setWordWrap(true);
-    scannedPath->setStyleSheet("color: #a9b8ac; padding: 10px; background: #171e19; border-radius: 7px;");
-    layout->addWidget(scannedPath);
+    scanLayout->addWidget(scannedPath);
+    layout->addWidget(scanGroup);
     layout->addStretch();
+
+    refreshScanLocations();
+    auto *scanModel = qobject_cast<QStandardItemModel *>(scanLocations->model());
+    connect(scanModel, &QStandardItemModel::itemChanged, this, [this](QStandardItem *) {
+        saveScanLocations();
+        updateScanLocationsLabel();
+    });
+    connect(scanLocations, qOverload<int>(&QComboBox::activated), this, [this](int index) {
+        if (index > 0) QTimer::singleShot(0, this, [this] { scanLocations->setCurrentIndex(0); updateScanLocationsLabel(); });
+    });
+    connect(addFolder, &QPushButton::clicked, this, [this] {
+        const QString picked = QFileDialog::getExistingDirectory(this, "Add a folder to scan", QDir::homePath());
+        if (picked.isEmpty()) return;
+        const QString path = QDir::cleanPath(QFileInfo(picked).absoluteFilePath());
+        if (!folders.contains(path)) folders << path;
+        if (!scanRoots.contains(path)) scanRoots << path;
+        refreshScanLocations();
+        saveScanLocations();
+    });
+    connect(scanButton, &QPushButton::clicked, this, &PlayerWindow::scanLibrary);
+    connect(autoToggle, &QSlider::valueChanged, this, [this, autoToggle](int value) {
+        autoScan = value != 0;
+        QSettings().setValue("library/autoScan", autoScan);
+        if (autoScan) scanLibrary();
+        else scanStatus->setText("Automatic scanning is off.");
+    });
 
     connect(scannedTracks, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
         scannedPath->setText(index >= 0 ? scannedTracks->itemData(index, Qt::UserRole).toString()
                                         : "The full file path appears here after a scan.");
     });
-    return page;
+    auto *scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidget(page);
+    return scroll;
+}
+
+void PlayerWindow::applyTheme(const QString &requestedTheme)
+{
+    struct Palette {
+        QString background;
+        QString surface;
+        QString raised;
+        QString border;
+        QString accent;
+        QString text;
+        QString muted;
+        QString input;
+        QString onAccent;
+    };
+    static const QHash<QString, Palette> palettes = {
+        {"moss", {"#0f2119", "#18261f", "#223128", "#34443a", "#86c9a2", "#edf4ef", "#a8b8ac", "#142019", "#102019"}},
+        {"onyx", {"#090b0a", "#171a18", "#222723", "#343a35", "#9fd6b4", "#f0f3f0", "#aab4ad", "#111412", "#102019"}},
+        {"tide", {"#101c28", "#182633", "#223443", "#35485a", "#8fbbe0", "#edf3f8", "#a8b6c4", "#14202b", "#10202c"}},
+        {"ember", {"#231810", "#2c2118", "#392a1e", "#514031", "#dfaa73", "#f8eee4", "#c5b19e", "#281d15", "#2a1d11"}},
+        {"plum", {"#151521", "#1c1d2a", "#262838", "#383a4b", "#8995d0", "#f0f1f7", "#aeb2c1", "#171824", "#171927"}},
+        {"paper", {"#eef0ea", "#f8f9f5", "#e2e6dd", "#cfd5ca", "#23684a", "#242a24", "#687166", "#ffffff", "#ffffff"}}
+    };
+    const QString key = palettes.contains(requestedTheme) ? requestedTheme : QString("plum");
+    const Palette p = palettes.value(key);
+    themeName = key;
+    QSettings().setValue("appearance/theme", key);
+
+    const QString qss = QStringLiteral(R"(
+        QMainWindow { background: %1; color: %2; font-family: "Segoe UI"; font-size: 14px; }
+        QWidget { background: transparent; color: %2; }
+        QWidget#appRoot { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 %1, stop:1 %3); }
+        QFrame#navigation, QFrame#playerbar { background: %3; border: 1px solid %4; border-radius: 20px; }
+        QLabel#brand { color: %2; font-size: 21px; font-weight: 700; padding: 8px 5px 16px; }
+        QLabel#mutedLabel { color: %7; }
+        QPushButton { color: %2; background: %8; border: 1px solid %4; border-radius: 20px; padding: 9px 15px; }
+        QPushButton:hover { background: %3; border-color: %5; }
+        QPushButton:checked { background: %5; color: %9; border-color: %5; }
+        QPushButton#navButton { text-align: left; background: transparent; border-color: transparent; color: %7; padding-left: 14px; }
+        QPushButton#navButton:hover { background: %8; border-color: %4; }
+        QPushButton#navButton:checked { background: %8; color: %2; border-color: %4; }
+        QPushButton#eqPreset { padding: 7px 16px; }
+        QPushButton#eqReset { background: transparent; }
+        QPushButton#transportButton { min-width: 42px; max-width: 42px; min-height: 42px; max-height: 42px; padding: 0; background: transparent; border-color: transparent; color: %7; font-size: 18px; }
+        QPushButton#transportButton:hover, QPushButton#transportButton:checked { background: %8; border-color: %4; color: %2; }
+        QPushButton#playButton { min-width: 54px; max-width: 54px; min-height: 54px; max-height: 54px; padding: 0; border-radius: 27px; background: %5; color: %9; border-color: %5; font-size: 20px; }
+        QLineEdit, QListWidget, QTableWidget, QComboBox { color: %2; background: %6; border: 1px solid %4; border-radius: 14px; padding: 9px 12px; selection-background-color: %8; }
+        QComboBox { min-height: 24px; padding-right: 30px; }
+        QComboBox::drop-down { width: 30px; border: none; }
+        QComboBox QAbstractItemView { color: %2; background: %3; border: 1px solid %4; selection-background-color: %8; padding: 5px; }
+        QListWidget::item { padding: 10px; border-radius: 10px; }
+        QListWidget::item:selected, QTableWidget::item:selected { color: %2; background: %8; }
+        QTableWidget { gridline-color: %4; }
+        QHeaderView::section { color: %7; background: %3; border: none; padding: 9px; }
+        QGroupBox { color: %2; background: %3; border: 1px solid %4; border-radius: 18px; margin-top: 9px; padding: 14px; font-weight: 600; }
+        QGroupBox::title { subcontrol-origin: margin; left: 16px; padding: 0 6px; }
+        QSlider::groove:horizontal { height: 5px; background: %4; border-radius: 3px; }
+        QSlider::sub-page:horizontal { background: %5; border-radius: 3px; }
+        QSlider::handle:horizontal { width: 18px; margin: -7px 0; background: %5; border: 2px solid %3; border-radius: 10px; }
+        QSlider#eqToggle::groove:horizontal { height: 24px; background: %8; border: 1px solid %4; border-radius: 12px; }
+        QSlider#eqToggle::sub-page:horizontal { background: %5; border-radius: 12px; }
+        QSlider#eqToggle::handle:horizontal { width: 18px; height: 18px; margin: 2px 0; background: %2; border: 1px solid %4; border-radius: 10px; }
+        QScrollArea { background: transparent; border: none; }
+        QScrollBar:vertical, QScrollBar:horizontal { background: transparent; width: 9px; height: 9px; margin: 2px; }
+        QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: %4; border-radius: 4px; min-height: 24px; min-width: 24px; }
+        QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+        QStatusBar { color: %7; background: transparent; border: none; }
+        QMenu { color: %2; background: %3; border: 1px solid %4; border-radius: 12px; padding: 5px; }
+        QMenu::item { padding: 9px 18px; border-radius: 8px; }
+        QMenu::item:selected { background: %8; }
+    )").arg(p.background, p.text, p.surface, p.border, p.accent, p.input, p.muted, p.raised, p.onAccent);
+    setStyleSheet(qss);
+    if (themeSelect) {
+        const QSignalBlocker blocker(themeSelect);
+        themeSelect->setCurrentIndex(themeSelect->findData(key));
+    }
 }
 
 void PlayerWindow::scanLibrary()
@@ -377,13 +654,110 @@ void PlayerWindow::scanLibrary()
         statusBar()->showMessage("A full drive scan is already running.", 4000);
         return;
     }
-    QStringList roots = folders;
-    for (const QStorageInfo &volume : QStorageInfo::mountedVolumes())
-        if (volume.isValid() && volume.isReady() && !volume.rootPath().isEmpty()) roots << volume.rootPath();
+    QStringList roots;
+    auto *model = qobject_cast<QStandardItemModel *>(scanLocations->model());
+    for (int i = 1; model && i < model->rowCount(); ++i) {
+        const QStandardItem *item = model->item(i);
+        if (item && item->checkState() == Qt::Checked) roots << item->data(Qt::UserRole).toString();
+    }
     roots.removeDuplicates();
-    scanStatus->setText("Scanning mounted drives and selected folders. Large drives can take several minutes.");
-    statusBar()->showMessage("Scanning all mounted drives…");
+    if (roots.isEmpty()) {
+        scanStatus->setText("Select at least one drive or folder to scan.");
+        return;
+    }
+    scanRoots = roots;
+    saveScanLocations();
+    scanStatus->setText(QString("Scanning %1 selected location(s). Large drives can take several minutes.").arg(roots.size()));
+    statusBar()->showMessage("Scanning selected drives and folders…");
     scanWatcher->setFuture(QtConcurrent::run([roots] { return scanAudioFiles(roots); }));
+}
+
+void PlayerWindow::refreshScanLocations()
+{
+    if (!scanLocations) return;
+    auto *model = qobject_cast<QStandardItemModel *>(scanLocations->model());
+    if (!model) return;
+    const QSignalBlocker blocker(model);
+    scanLocations->clear();
+    auto *placeholder = new QStandardItem("Choose drives or folders…");
+    placeholder->setFlags(Qt::ItemIsEnabled);
+    model->appendRow(placeholder);
+    QSet<QString> added;
+    const auto append = [this, &added, model](const QString &path, const QString &label) {
+        if (path.isEmpty() || added.contains(QDir::cleanPath(path))) return;
+        const QString clean = QDir::cleanPath(path);
+        added.insert(clean);
+        auto *item = new QStandardItem(label);
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+        item->setData(clean, Qt::UserRole);
+        item->setToolTip(clean);
+        item->setCheckState(scanRoots.contains(clean) ? Qt::Checked : Qt::Unchecked);
+        model->appendRow(item);
+    };
+
+    for (const QStorageInfo &volume : QStorageInfo::mountedVolumes()) {
+        if (!volume.isValid() || !volume.isReady() || volume.rootPath().isEmpty()) continue;
+        const QString root = QDir::cleanPath(volume.rootPath());
+        QString name = volume.displayName().trimmed();
+        if (name.isEmpty()) name = root;
+        append(root, QString("Drive: %1 (%2)").arg(name, root));
+    }
+    for (const auto location : {QStandardPaths::MusicLocation, QStandardPaths::DownloadLocation,
+                                QStandardPaths::DocumentsLocation, QStandardPaths::DesktopLocation,
+                                QStandardPaths::MoviesLocation}) {
+        const QString path = QStandardPaths::writableLocation(location);
+        if (QFileInfo(path).isDir()) append(path, QString("Folder: %1 (%2)").arg(QFileInfo(path).fileName(), QDir::toNativeSeparators(path)));
+    }
+    for (const QString &path : folders) append(path, QString("Folder: %1 (%2)").arg(QFileInfo(path).fileName(), QDir::toNativeSeparators(path)));
+    scanLocations->setCurrentIndex(0);
+    updateScanLocationsLabel();
+}
+
+void PlayerWindow::saveScanLocations()
+{
+    if (!scanLocations) return;
+    scanRoots.clear();
+    auto *model = qobject_cast<QStandardItemModel *>(scanLocations->model());
+    for (int i = 1; model && i < model->rowCount(); ++i) {
+        const auto *item = model->item(i);
+        if (item && item->checkState() == Qt::Checked) scanRoots << item->data(Qt::UserRole).toString();
+    }
+    QSettings().setValue("library/folders", folders);
+    QSettings().setValue("library/selectedRoots", scanRoots);
+}
+
+void PlayerWindow::updateScanLocationsLabel()
+{
+    if (!scanLocations) return;
+    const int count = scanRoots.size();
+    scanLocations->setEditText(count == 0 ? "Choose drives or folders…"
+                                          : QString("%1 location%2 selected").arg(count).arg(count == 1 ? "" : "s"));
+}
+
+void PlayerWindow::applyEqPreset(const QString &preset)
+{
+    if (preset.isEmpty()) return;
+    QVector<double> gains(5, 0.0);
+    if (preset == "Bass boost") gains = {6, 4, 0, -1, 2};
+    else if (preset == "Treble boost") gains = {0, -1, 0, 4, 5};
+    else if (preset == "Vocal") gains = {-2, 1, 3, 2, -1};
+    else if (preset == "Rock") gains = {4, 2, -1, 2, 4};
+    else if (preset == "Pop") gains = {-1, 2, 4, 2, -1};
+    else if (preset == "Jazz") gains = {3, 1, -1, 1, 3};
+    else if (preset == "Classical") gains = {2, 1, 0, 1, 2};
+    else if (preset == "Electronic") gains = {5, 3, 0, 2, 4};
+    else if (preset == "Hip hop") gains = {5, 4, 1, 3, 1};
+    eqGains = gains;
+    eqPresetName = preset;
+    for (int i = 0; i < eqSliders.size(); ++i) {
+        const QSignalBlocker sliderBlocker(eqSliders[i]);
+        eqSliders[i]->setValue(qRound(eqGains[i]));
+        eqGainLabels[i]->setText(QString::number(qRound(eqGains[i])) + " dB");
+    }
+    for (auto *presetButton : eqPresetButtons) presetButton->setChecked(presetButton->text() == preset);
+    QVariantList saved; for (double g : eqGains) saved << g;
+    QSettings().setValue("equalizer/preset", preset);
+    QSettings().setValue("equalizer/gains", saved);
 }
 
 void PlayerWindow::refreshScannedTracks()
@@ -454,6 +828,8 @@ void PlayerWindow::playCurrent()
 
 void PlayerWindow::updatePlaybackUi()
 {
+    if (auto *play = findChild<QPushButton *>("playButton"))
+        play->setText(player->playbackState() == QMediaPlayer::PlayingState ? "Ⅱ" : "▶");
     if (songIndex >= 0 && songIndex < queue.size() && !queue[songIndex].radio) {
         const auto metadata = player->metaData();
         const QString title = metadata.stringValue(QMediaMetaData::Title);
