@@ -10,6 +10,7 @@ A music player for phones, tablets, computers and TVs. No accounts, no tracking.
 - **Match wallpaper:** Windows, Linux (GNOME, KDE) and macOS read the desktop wallpaper; Android 12+ uses the system's wallpaper-derived color; anywhere else (iPhone, iPad, browser, older TVs) choose a picture.
 - **Swipe:** optional (Settings), left for next and right for previous, on the player or anywhere. Lock screens use the system buttons; apps cannot read gestures there.
 - **Playback:** queue, repeat, favorites, playlists, Radio Browser search, and a sleep timer (up to 12 hours with a fade-out, or end of the current song). The native desktop app keeps the timer running when the computer is locked.
+- **Desktop controls:** a floating mini player with cover art, seek, shuffle, repeat, and transport controls; Windows also adds previous, play/pause, and next buttons to the taskbar hover preview.
 
 ## Platforms
 
