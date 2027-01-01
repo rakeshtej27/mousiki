@@ -5,14 +5,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent)
 
 qt_add_executable(mousiki
     main.cpp
     playerwindow.cpp
     playerwindow.h
 )
-target_link_libraries(mousiki PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network)
+target_link_libraries(mousiki PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network Qt6::Concurrent)
 set_target_properties(mousiki PROPERTIES
     WIN32_EXECUTABLE TRUE
     MACOSX_BUNDLE TRUE
