@@ -1,6 +1,7 @@
 #include "playerwindow.h"
 
 #include <QCloseEvent>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
@@ -15,6 +16,7 @@
 #include <QMenu>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QSignalBlocker>
 #include <QUrlQuery>
 #include <QListWidget>
 #include <QMessageBox>
@@ -29,6 +31,8 @@
 #include <QUrl>
 #include <QSettings>
 #include <QStatusBar>
+#include <QStorageInfo>
+#include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
 
 namespace {
@@ -40,13 +44,63 @@ QPushButton *button(const QString &text, QWidget *parent = nullptr)
     b->setCursor(Qt::PointingHandCursor);
     return b;
 }
+
+bool skipSystemDirectory(const QString &path)
+{
+    const QString clean = QDir::cleanPath(path);
+#ifdef Q_OS_WIN
+    const QString name = QFileInfo(clean).fileName().toCaseFolded();
+    const QString parent = QFileInfo(clean).absolutePath();
+    const QString root = QStorageInfo(clean).rootPath();
+    return QDir::cleanPath(parent).compare(QDir::cleanPath(root), Qt::CaseInsensitive) == 0
+        && QStringList{"windows", "$recycle.bin",
+                       "system volume information", "recovery", "perflogs"}.contains(name);
+#elif defined(Q_OS_MACOS)
+    for (const QString &prefix : {"/System", "/Library", "/private/var", "/dev", "/Volumes/Recovery"})
+        if (clean == prefix || clean.startsWith(prefix + QDir::separator())) return true;
+#else
+    for (const QString &prefix : {"/proc", "/sys", "/dev", "/run", "/tmp", "/var", "/usr", "/bin",
+                                  "/sbin", "/lib", "/lib64", "/etc", "/boot", "/snap"})
+        if (clean == prefix || clean.startsWith(prefix + QDir::separator())) return true;
+#endif
+    return false;
+}
+
+QStringList scanAudioFiles(const QStringList &roots)
+{
+    QStringList pending = roots;
+    QSet<QString> visitedDirs;
+    QSet<QString> seenFiles;
+    QStringList found;
+    const QDir::Filters filters = QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks | QDir::Hidden | QDir::System;
+    while (!pending.isEmpty()) {
+        const QString folder = QDir::cleanPath(pending.takeLast());
+        if (visitedDirs.contains(folder) || skipSystemDirectory(folder)) continue;
+        visitedDirs.insert(folder);
+        const QFileInfoList entries = QDir(folder).entryInfoList(filters, QDir::Name | QDir::DirsFirst);
+        for (const QFileInfo &entry : entries) {
+            const QString path = QDir::cleanPath(entry.absoluteFilePath());
+            if (entry.isDir()) {
+                if (!skipSystemDirectory(path)) pending.push_back(path);
+                continue;
+            }
+            if (!entry.isFile() || !audioExtensions.contains(entry.suffix().toLower()) || seenFiles.contains(path)) continue;
+            seenFiles.insert(path);
+            found.push_back(path);
+        }
+    }
+    std::sort(found.begin(), found.end(), [](const QString &a, const QString &b) { return a.toCaseFolded() < b.toCaseFolded(); });
+    return found;
+}
 }
 
 PlayerWindow::PlayerWindow(QWidget *parent)
     : QMainWindow(parent), player(new QMediaPlayer(this)), audio(new QAudioOutput(this)),
       sleepTimer(new QTimer(this)), fadeTimer(new QTimer(this)), network(new QNetworkAccessManager(this)),
       songs(nullptr), radioStations(nullptr), favorites(nullptr), playlists(nullptr), pages(nullptr),
-      nowTitle(nullptr), nowArtist(nullptr), timerStatus(nullptr), seek(nullptr), volume(nullptr), radioSearch(nullptr)
+      scannedTracks(nullptr), scanStatus(nullptr), scannedPath(nullptr),
+      nowTitle(nullptr), nowArtist(nullptr), timerStatus(nullptr), seek(nullptr), volume(nullptr), radioSearch(nullptr),
+      scanWatcher(new QFutureWatcher<QStringList>(this))
 {
     player->setAudioOutput(audio);
     audio->setVolume(0.8);
@@ -96,6 +150,16 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     connect(player, &QMediaPlayer::errorOccurred, this, [this](QMediaPlayer::Error, const QString &message) {
         if (!message.isEmpty()) statusBar()->showMessage(message, 7000);
     });
+    connect(scanWatcher, &QFutureWatcher<QStringList>::finished, this, [this] {
+        libraryTracks.clear();
+        const QStringList found = scanWatcher->result();
+        libraryTracks.reserve(found.size());
+        for (const QString &path : found) libraryTracks.push_back({path, displayName(path), QString(), false});
+        refreshTracks();
+        refreshScannedTracks();
+        scanStatus->setText(QString("Scan finished. Found %1 audio files across mounted drives and selected folders.").arg(libraryTracks.size()));
+        statusBar()->showMessage(QString("Found %1 local audio files").arg(libraryTracks.size()), 5000);
+    });
 
     QSettings settings;
     folders = settings.value("library/folders", QStringList{QDir::home().filePath("Music")}).toStringList();
@@ -137,7 +201,7 @@ void PlayerWindow::buildUi()
     auto *main = new QHBoxLayout;
     auto *nav = new QVBoxLayout;
     auto *brand = new QLabel("mousikí"); brand->setObjectName("brand"); nav->addWidget(brand);
-    const QStringList labels = {"Library", "Radio", "Favorites"};
+    const QStringList labels = {"Library", "Radio", "Favorites", "Settings"};
     for (int i = 0; i < labels.size(); ++i) {
         auto *b = button(labels[i]); b->setCheckable(true); if (i == 0) b->setChecked(true);
         nav->addWidget(b);
@@ -168,6 +232,7 @@ void PlayerWindow::buildUi()
     pages->addWidget(buildLibraryPage());
     pages->addWidget(buildRadioPage());
     pages->addWidget(buildFavoritesPage());
+    pages->addWidget(buildSettingsPage());
     main->addWidget(pages, 1);
     outer->addLayout(main, 1);
 
@@ -211,7 +276,7 @@ QWidget *PlayerWindow::buildLibraryPage()
     auto *page = new QWidget; auto *layout = new QVBoxLayout(page);
     auto *heading = new QLabel("Your music"); heading->setStyleSheet("font-size: 24px; font-weight: 600;"); layout->addWidget(heading);
     songs = new QListWidget; songs->setSelectionMode(QAbstractItemView::SingleSelection); layout->addWidget(songs);
-    connect(songs, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) { playIndex(item->data(Qt::UserRole).toInt()); });
+    connect(songs, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) { queue = libraryTracks; playIndex(item->data(Qt::UserRole).toInt()); });
     return page;
 }
 
@@ -256,7 +321,7 @@ QWidget *PlayerWindow::buildFavoritesPage()
     connect(add, &QPushButton::clicked, this, &PlayerWindow::addCurrentToPlaylist);
     connect(favorites, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
         const QString key = item->data(Qt::UserRole).toString();
-        for (int i = 0; i < queue.size(); ++i) if (trackKey(queue[i]) == key) { playIndex(i); return; }
+        for (int i = 0; i < libraryTracks.size(); ++i) if (trackKey(libraryTracks[i]) == key) { queue = libraryTracks; playIndex(i); return; }
         for (const QString &path : favoritePaths) if (path == key) { addFiles({path}, true); return; }
     });
     connect(playlists, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
@@ -268,42 +333,93 @@ QWidget *PlayerWindow::buildFavoritesPage()
     return page;
 }
 
+QWidget *PlayerWindow::buildSettingsPage()
+{
+    auto *page = new QWidget;
+    auto *layout = new QVBoxLayout(page);
+    auto *heading = new QLabel("Settings");
+    heading->setStyleSheet("font-size: 24px; font-weight: 600;");
+    layout->addWidget(heading);
+
+    auto *scanButton = button("Scan all mounted drives");
+    layout->addWidget(scanButton, 0, Qt::AlignLeft);
+    connect(scanButton, &QPushButton::clicked, this, &PlayerWindow::scanLibrary);
+
+    scanStatus = new QLabel("Scanning has not started yet.");
+    scanStatus->setWordWrap(true);
+    layout->addWidget(scanStatus);
+
+    auto *label = new QLabel("Scanned song and file location");
+    layout->addWidget(label);
+    scannedTracks = new QComboBox;
+    scannedTracks->setMinimumWidth(480);
+    scannedTracks->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    scannedTracks->setMinimumContentsLength(45);
+    layout->addWidget(scannedTracks);
+
+    scannedPath = new QLabel("The full file path appears here after a scan.");
+    scannedPath->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    scannedPath->setWordWrap(true);
+    scannedPath->setStyleSheet("color: #a9b8ac; padding: 10px; background: #171e19; border-radius: 7px;");
+    layout->addWidget(scannedPath);
+    layout->addStretch();
+
+    connect(scannedTracks, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        scannedPath->setText(index >= 0 ? scannedTracks->itemData(index, Qt::UserRole).toString()
+                                        : "The full file path appears here after a scan.");
+    });
+    return page;
+}
+
 void PlayerWindow::scanLibrary()
 {
-    songs->clear();
-    QSet<QString> seen;
-    for (const QString &folder : folders) {
-        if (!QFileInfo(folder).isDir()) continue;
-        QDirIterator it(folder, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext()) {
-            const QString path = it.next();
-            if (!audioExtensions.contains(QFileInfo(path).suffix().toLower()) || seen.contains(path)) continue;
-            seen.insert(path); queue.push_back({path, displayName(path), QString(), false});
-        }
+    if (scanWatcher->isRunning()) {
+        statusBar()->showMessage("A full drive scan is already running.", 4000);
+        return;
     }
-    std::sort(queue.begin(), queue.end(), [](const Track &a, const Track &b) { return a.title.toCaseFolded() < b.title.toCaseFolded(); });
-    refreshTracks(); statusBar()->showMessage(QString("Found %1 local audio files").arg(queue.size()), 4000);
+    QStringList roots = folders;
+    for (const QStorageInfo &volume : QStorageInfo::mountedVolumes())
+        if (volume.isValid() && volume.isReady() && !volume.rootPath().isEmpty()) roots << volume.rootPath();
+    roots.removeDuplicates();
+    scanStatus->setText("Scanning mounted drives and selected folders. Large drives can take several minutes.");
+    statusBar()->showMessage("Scanning all mounted drives…");
+    scanWatcher->setFuture(QtConcurrent::run([roots] { return scanAudioFiles(roots); }));
+}
+
+void PlayerWindow::refreshScannedTracks()
+{
+    if (!scannedTracks) return;
+    const QSignalBlocker blocker(scannedTracks);
+    scannedTracks->clear();
+    for (const Track &track : libraryTracks)
+        scannedTracks->addItem(track.title, track.path);
+    if (scannedTracks->count() > 0) scannedPath->setText(scannedTracks->currentData(Qt::UserRole).toString());
+    else scannedPath->setText("No audio files found on the mounted drives and selected folders.");
 }
 
 void PlayerWindow::addFiles(const QStringList &paths, bool playFirst)
 {
+    const int firstAdded = libraryTracks.size();
     for (const QString &path : paths) {
         const QString normalized = QFileInfo(path).absoluteFilePath();
         if (!QFileInfo(normalized).isFile() || !audioExtensions.contains(QFileInfo(normalized).suffix().toLower())) continue;
-        bool exists = false; for (const auto &t : queue) if (t.path == normalized) { exists = true; break; }
-        if (!exists) queue.push_back({normalized, displayName(normalized), QString(), false});
+        bool exists = false; for (const auto &t : libraryTracks) if (t.path == normalized) { exists = true; break; }
+        if (!exists) libraryTracks.push_back({normalized, displayName(normalized), QString(), false});
     }
     refreshTracks();
-    if (playFirst && !queue.isEmpty()) playIndex(queue.size() - paths.size());
+    refreshScannedTracks();
+    if (playFirst && libraryTracks.size() > firstAdded) {
+        queue = libraryTracks;
+        playIndex(firstAdded);
+    }
 }
 
 void PlayerWindow::refreshTracks()
 {
     if (!songs) return;
     songs->clear();
-    for (int i = 0; i < queue.size(); ++i) {
-        if (queue[i].radio) continue;
-        auto *item = new QListWidgetItem(queue[i].title, songs); item->setToolTip(queue[i].path); item->setData(Qt::UserRole, i);
+    for (int i = 0; i < libraryTracks.size(); ++i) {
+        auto *item = new QListWidgetItem(libraryTracks[i].title, songs); item->setToolTip(libraryTracks[i].path); item->setData(Qt::UserRole, i);
     }
 }
 
