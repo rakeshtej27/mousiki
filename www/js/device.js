@@ -127,7 +127,8 @@ const rangedFile = (url, name, size) => ({
   }),
 });
 
-async function scanDesktop(thumbnail) {
+async function scanDesktop(thumbnail, choose = false) {
+  if (choose) await window.mousikiDesktop.chooseMusicFolders();
   const files = await window.mousikiDesktop.scanMusic();
   const cache = await db.get('tagCache', {});
   const next = {};
@@ -152,4 +153,4 @@ async function scanDesktop(thumbnail) {
 }
 
 /** Returns the songs found. Throws with code 'DENIED' if the user has not allowed access. */
-export const scanDevice = ({ ask = false, thumbnail } = {}) => (android() ? scanAndroid(ask) : scanDesktop(thumbnail));
+export const scanDevice = ({ ask = false, thumbnail, choose = false } = {}) => (android() ? scanAndroid(ask) : scanDesktop(thumbnail, choose));

@@ -3,4 +3,5 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('mousikiDesktop', {
   wallpaper: () => ipcRenderer.invoke('wallpaper'),
   scanMusic: () => ipcRenderer.invoke('scan-music'),
+  chooseMusicFolders: () => ipcRenderer.invoke('choose-music-folders'),
 });

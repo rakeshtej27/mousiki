@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, protocol, net, shell, screen, session, ipcMain } = require('electron');
+const { app, BrowserWindow, Menu, protocol, net, shell, screen, session, ipcMain, dialog } = require('electron');
 const readWallpaper = require('./wallpaper');
 const library = require('./library');
 const fs = require('fs');
@@ -15,6 +15,20 @@ app.userAgentFallback = app.userAgentFallback.replace(/mousik\S*\/(\S+)/, 'mousi
 protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }]);
 
 const stateFile = () => path.join(app.getPath('userData'), 'window.json');
+const musicFoldersFile = () => path.join(app.getPath('userData'), 'music-folders.json');
+function extraMusicFolders() {
+  try {
+    const folders = JSON.parse(fs.readFileSync(musicFoldersFile(), 'utf8'));
+    return Array.isArray(folders) ? folders.filter((folder) => {
+      if (typeof folder !== 'string') return false;
+      try { return fs.statSync(folder).isDirectory(); } catch { return false; }
+    }) : [];
+  } catch { return []; }
+}
+function saveExtraMusicFolders(folders) {
+  fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  fs.writeFileSync(musicFoldersFile(), JSON.stringify(folders));
+}
 function savedBounds() {
   try {
     const b = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
@@ -51,7 +65,26 @@ else {
       return net.fetch(pathToFileURL(file).toString());
     });
     ipcMain.handle('wallpaper', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? readWallpaper() : null));
-    ipcMain.handle('scan-music', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? library.scan(app.getPath('music')) : []));
+    ipcMain.handle('scan-music', (event) => {
+      if (!event.senderFrame?.url.startsWith('app://mousiki/')) return [];
+      const roots = [app.getPath('music'), ...extraMusicFolders()].filter((folder) => {
+        try { return fs.statSync(folder).isDirectory(); } catch { return false; }
+      });
+      return library.scan(roots);
+    });
+    ipcMain.handle('choose-music-folders', async (event) => {
+      if (!event.senderFrame?.url.startsWith('app://mousiki/')) return { canceled: true, folders: [] };
+      const current = extraMusicFolders();
+      const result = await dialog.showOpenDialog(win, {
+        title: 'Add folders to your music library',
+        defaultPath: current[current.length - 1] || app.getPath('music'),
+        properties: ['openDirectory', 'multiSelections'],
+      });
+      if (result.canceled) return { canceled: true, folders: current };
+      const folders = [...new Set([...current, ...result.filePaths])];
+      saveExtraMusicFolders(folders);
+      return { canceled: false, folders };
+    });
     // Many radio stations and playlists do not send CORS headers; without them the page cannot read HLS streams.
     session.defaultSession.webRequest.onHeadersReceived((details, done) => {
       const headers = details.responseHeaders || {};

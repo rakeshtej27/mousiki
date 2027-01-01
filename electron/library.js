@@ -9,27 +9,39 @@ const TYPES = { '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.aac': 'audio/aac', 
 const MAX_FILES = 5000;
 const found = new Map();
 
-async function walk(dir, depth, out) {
+async function walk(dir, depth, out, files, root = false) {
   let entries;
-  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+  catch (e) {
+    if (root) throw new Error(`Could not read music folder ${dir}: ${e.message}`);
+    return;
+  }
   for (const e of entries) {
     if (out.length >= MAX_FILES) return;
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
-    if (e.isDirectory() && depth < 6) await walk(full, depth + 1, out);
+    if (e.isDirectory() && depth < 12) await walk(full, depth + 1, out, files);
     else if (e.isFile() && TYPES[path.extname(e.name).toLowerCase()]) {
       const stat = await fsp.stat(full).catch(() => null);
       if (!stat || stat.size < 20 * 1024) continue;
       const id = crypto.createHash('sha1').update(full).digest('hex');
-      found.set(id, full);
+      if (files.has(id)) continue;
+      files.set(id, full);
       out.push({ id, name: e.name, size: stat.size, mtime: Math.round(stat.mtimeMs) });
     }
   }
 }
 
-async function scan(root) {
+async function scan(roots) {
+  if (!Array.isArray(roots)) roots = [roots];
   const out = [];
-  await walk(root, 0, out);
+  const files = new Map();
+  for (const root of [...new Set(roots.filter((value) => typeof value === 'string' && value))]) {
+    if (out.length >= MAX_FILES) break;
+    await walk(root, 0, out, files, true);
+  }
+  found.clear();
+  for (const [id, file] of files) found.set(id, file);
   return out;
 }
 
