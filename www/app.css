@@ -360,3 +360,12 @@ input[type="range"]::-webkit-slider-thumb { appearance: none; width: 18px; heigh
 @media (prefers-reduced-motion: reduce) { .cover.from-right, .cover.from-left { animation: none; } }
 
 .quality { text-align: center; margin: 10px 0 2px; font-size: .78rem; letter-spacing: .01em; font-variant-numeric: tabular-nums; }
+
+/* Scanned songs: tick boxes, the "In library" mark, and file paths. */
+.scanned li .pick { flex: none; width: 20px; height: 20px; margin-left: 10px; accent-color: var(--accent); }
+.scanned li > .item { flex: 1; min-width: 0; }
+.scanned .tag { flex: none; font-size: 11px; color: var(--accent); white-space: nowrap; }
+.pick-actions .btn:disabled { opacity: .45; cursor: default; }
+@media (max-width: 520px) { .scanned .tag { display: none; } .pick-actions .btn { flex: 1 1 45%; padding: 0 10px; } }
+.path { margin: 0; overflow-wrap: anywhere; user-select: text; font-size: 13px; color: var(--muted); }
+@media (min-width: 760px) { #mini .quick .wide { display: inline-flex; } }

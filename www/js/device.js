@@ -146,7 +146,7 @@ async function scanDesktop(thumbnail, choose = false) {
       if (quality) { info.quality = quality; if (quality.codec === 'ALAC') info.format = 'alac'; }
     }
     next[key] = info;
-    tracks.push({ id: `local:device:${f.id}`, type: 'local', device: true, file: `${f.name}:${f.size}`, added: f.mtime, src, ...info });
+    tracks.push({ id: `local:device:${f.id}`, type: 'local', device: true, file: `${f.name}:${f.size}`, path: f.path, added: f.mtime, src, ...info });
   }
   await db.set('tagCache', next);
   return tracks;

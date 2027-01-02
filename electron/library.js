@@ -34,7 +34,7 @@ async function walk(dir, depth, out, files, root = false, options = {}) {
       const id = crypto.createHash('sha1').update(full).digest('hex');
       if (files.has(id)) continue;
       files.set(id, full);
-      out.push({ id, name: e.name, size: stat.size, mtime: Math.round(stat.mtimeMs) });
+      out.push({ id, name: e.name, path: full, size: stat.size, mtime: Math.round(stat.mtimeMs) });
     }
   }
 }
@@ -88,5 +88,12 @@ async function serve(id, request) {
   return new Response(Readable.toWeb(fs.createReadStream(file, { start, end })), { status: match ? 206 : 200, headers });
 }
 
-module.exports = { scan, scanComputer, serve };
+/** The scanned files, kept between runs so library songs play at once, before the next scan has finished. */
+const index = () => Object.fromEntries(found);
+function restore(saved) {
+  for (const [id, file] of Object.entries(saved || {})) if (typeof file === 'string' && TYPES[path.extname(file).toLowerCase()]) found.set(id, file);
+}
+const pathOf = (id) => found.get(id) || '';
+
+module.exports = { scan, scanComputer, serve, index, restore, pathOf, TYPES };
 

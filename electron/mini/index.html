@@ -7,35 +7,38 @@
 <title>mousikí mini player</title>
 <link rel="stylesheet" href="mini.css">
 </head>
-<body class="idle">
+<body class="idle card">
 <div id="back"></div>
 <header>
   <button id="menu" title="Mini player options" aria-label="Mini player options"></button>
-  <span class="grip" aria-hidden="true"></span>
+  <span id="grip" aria-hidden="true" title="Drag to move"></span>
   <button id="close" title="Close" aria-label="Close mini player"></button>
 </header>
 <main>
-  <div class="art">
+  <div id="art" class="art">
     <div id="cover"></div>
-    <div class="controls">
-      <button id="mute"></button>
-      <button id="shuffle"></button>
-      <button id="prev" title="Previous" aria-label="Previous"></button>
-      <button id="toggle"></button>
-      <button id="next" title="Next" aria-label="Next"></button>
-      <button id="repeat"></button>
-      <button id="share" title="Copy song name" aria-label="Copy song name"></button>
-    </div>
   </div>
 </main>
-<div class="seekarea">
+<div id="controls" class="controls">
+  <button id="mute"></button>
+  <button id="shuffle"></button>
+  <button id="prev" title="Previous" aria-label="Previous"></button>
+  <button id="toggle"></button>
+  <button id="next" title="Next" aria-label="Next"></button>
+  <button id="repeat"></button>
+  <button id="share" title="Copy song name" aria-label="Copy song name"></button>
+</div>
+<div id="seekarea">
   <div class="times"><span id="elapsed"></span><span id="total"></span></div>
   <input id="seek" type="range" min="0" max="0" value="0" aria-label="Position">
 </div>
 <footer>
-  <div class="meta"><strong id="title"></strong><span id="artist"></span></div>
+  <div id="meta"><strong id="title"></strong><span id="artist"></span></div>
+  <button id="lyrics" title="Show lyrics" aria-label="Show lyrics" aria-pressed="false"></button>
   <button id="like"></button>
 </footer>
+<div id="volbox" class="closed" hidden><input id="volume" type="range" min="0" max="100" value="100" aria-label="Volume" aria-orientation="vertical"></div>
+<section id="words" aria-label="Lyrics" hidden></section>
 <div id="resize" title="Resize" aria-hidden="true"></div>
 <script src="mini.js"></script>
 </body>

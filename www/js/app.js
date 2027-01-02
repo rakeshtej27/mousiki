@@ -16,8 +16,8 @@ import { THEMES, look, applyLook, useImage, systemWallpaper } from './theme.js';
 const $ = (s) => document.querySelector(s);
 const view = $('#view'), mini = $('#mini'), now = $('#now'), dialog = $('#dialog');
 const player = new Player();
-const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, hidden: [], scanning: false, denied: false, limit: 200,
-  playlist: null, plView: 'list', onlyLossless: false, preferLossless: false, hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
+const state = { tab: 'library', library: [], favorites: [], playlists: [], online: true, filter: '', sort: 'title', autoScan: true, scanning: false, denied: false, limit: 200,
+  scanned: [], chosen: new Set(), selected: new Set(), scanFilter: '', scanShow: 'all', playlist: null, plView: 'list', onlyLossless: false, preferLossless: false, hiddenRadio: [], radio: { name: '', tag: '', country: '', rows: null }, discover: { q: '', items: null } };
 
 // ---- DOM helpers (text is always set as text, never as HTML: station names are untrusted) ----
 function h(tag, props = {}, ...children) {
@@ -33,6 +33,8 @@ function h(tag, props = {}, ...children) {
 }
 const PATHS = {
   miniplayer: 'M4 5h16v14H4zM12.500 12.500H17V16h-4.500z',
+  mic: 'M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM6 11a6 6 0 0 0 12 0M12 17v4M9 21h6',
+  scanned: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M7 12h10',
   library: 'M4 5v14M9 5v14M14 6l5 13', radio: 'M4 9h16v11H4zM7 9l10-5M15 14.5h.01M8 13v3', discover: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.500l-2 5-5 2 2-5z',
   heart: 'M12 20s-8-4.800-8-10.500A4.500 4.500 0 0 1 12 7a4.500 4.500 0 0 1 8 2.500C20 15.200 12 20 12 20z', settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
   play: 'M8 5l11 7-11 7z', pause: 'M8 5h2v14H8zM14 5h2v14h-2z', next: 'M6 6l9 6-9 6zM18 6v12', prev: 'M18 6l-9 6 9 6zM6 6v12',
@@ -97,7 +99,8 @@ function ask(title, placeholder, done, type = 'text') {
 // ---- Favorites and playlists ----
 const isFav = (t) => state.favorites.some((f) => f.id === t.id);
 const slim = (t) => (t.type === 'local' ? { id: t.id, type: 'local' } : t);
-const resolve = (t) => (t.type === 'local' ? state.library.find((l) => l.id === t.id) : t);
+// A favorite or playlist entry stays playable even if its song is taken out of the library.
+const resolve = (t) => (t.type === 'local' ? state.library.find((l) => l.id === t.id) || state.scanned.find((l) => l.id === t.id) : t);
 async function toggleFav(t) {
   state.favorites = isFav(t) ? state.favorites.filter((f) => f.id !== t.id) : [...state.favorites, slim(t)];
   await db.set('favorites', state.favorites);
@@ -121,7 +124,16 @@ function trackMenu(t, extra = []) {
         state.playlists.push({ id: String(Date.now()), name, tracks: [slim(t)] });
         await savePlaylists(); toast(`Added to ${name}`); render();
       }), 'primary', 'plus')), '', 'plus'),
+    t.path && button('Show file location', () => showLocation(t), '', 'library'),
     ...extra);
+}
+
+function showLocation(t) {
+  const desktop = window.mousikiDesktop;
+  sheet('File location',
+    h('p', { className: 'path' }, t.path),
+    desktop?.showFile && button('Show in folder', async () => { if (!(await desktop.showFile(t.device ? t.id.replace('local:device:', '') : t.path))) toast('That file is no longer there'); }, 'primary'),
+    button('Copy path', () => navigator.clipboard.writeText(t.path).then(() => toast('Path copied'), () => toast('Could not copy the path'))));
 }
 
 function queueUp(t) {
@@ -232,6 +244,8 @@ async function importFiles(fileList) {
       const fallback = nameFromFile(file.name);
       const track = { id, type: 'local', title: tags.title || fallback.title, artist: tags.artist || fallback.artist, album: tags.album || '',
         art: tags.picture ? await thumbnail(tags.picture) : '', added: Date.now() + n };
+      const from = window.mousikiDesktop?.pathFor?.(file);
+      if (from) track.path = from;
       const quality = await readQuality(file); // sample rate and bit depth of FLAC and WAV files
       if (quality) { track.quality = quality; if (quality.codec === 'ALAC') track.format = 'alac'; }
       await player.prepareNativeTrack(track, file);
@@ -252,14 +266,24 @@ async function importFiles(fileList) {
 const pickFiles = () => $('#files').click();
 
 // ---- Music already on the device ----
-function mergeDevice(found) {
+// A scan only fills the Scanned section. A scanned song is in the library once you add it.
+function applyScan(found) {
   const imported = state.library.filter((t) => !t.device);
   const copies = new Set(imported.map((t) => t.id));
-  const hidden = new Set(state.hidden);
-  const device = found.filter((t) => !hidden.has(t.id) && !copies.has(`local:${t.file}`));
-  const ids = new Set([...imported, ...device].map((t) => t.id));
-  for (const t of state.library) if (t.device && !ids.has(t.id)) player.forget(t.id);
-  state.library = [...imported, ...device];
+  const before = state.scanned;
+  state.scanned = found.filter((t) => !copies.has(`local:${t.file}`));
+  const ids = new Set(state.scanned.map((t) => t.id));
+  for (const t of before) if (!ids.has(t.id)) player.forget(t.id); // the file is gone
+  for (const id of state.selected) if (!ids.has(id)) state.selected.delete(id);
+  refreshLibrary();
+}
+function refreshLibrary() {
+  state.library = [...state.library.filter((t) => !t.device), ...state.scanned.filter((t) => state.chosen.has(t.id))];
+}
+async function setInLibrary(ids, on) {
+  for (const id of ids) { if (on) state.chosen.add(id); else state.chosen.delete(id); }
+  refreshLibrary();
+  await db.set('chosen', [...state.chosen]);
 }
 
 let lastScan = 0;
@@ -268,20 +292,21 @@ async function scan({ ask = false, announce = false, choose = false } = {}) {
   state.scanning = true;
   lastScan = Date.now();
   const typing = () => document.activeElement?.id === 'search';
-  if (state.tab === 'library' && !typing()) render();
+  const showsSongs = () => (state.tab === 'library' || state.tab === 'scanned') && !typing();
+  if (showsSongs()) render();
   try {
     const found = await scanDevice({ ask, thumbnail, choose });
     state.denied = false;
-    mergeDevice(found);
+    applyScan(found);
     await db.set('deviceTracks', found);
-    if (announce) toast(found.length ? `Found ${found.length} songs` : 'No songs found on this device');
+    if (announce) toast(found.length ? `Found ${found.length} songs. Pick the ones you want in Scanned.` : 'No songs found on this device');
   } catch (e) {
     state.denied = e?.code === 'DENIED';
-    if (state.denied) mergeDevice([]);
+    if (state.denied) applyScan([]);
     if (announce) toast(state.denied ? 'Allow music access in your phone’s app settings' : e?.message || 'The scan did not finish');
   } finally {
     state.scanning = false;
-    if ((state.tab === 'library' && !typing()) || state.tab === 'settings') render();
+    if (showsSongs() || state.tab === 'settings') render();
   }
 }
 document.addEventListener('visibilitychange', () => {
@@ -297,16 +322,101 @@ const SORTS = {
 };
 
 function removeButton(t) {
-  return [button(t.device ? 'Hide from library' : 'Delete from library', async () => {
+  return [button(t.device ? 'Remove from library' : 'Delete from library', async () => {
     dialog.close();
-    if (t.device) {
-      state.hidden.push(t.id); // the file itself is never touched
-      await db.set('hidden', state.hidden);
-    } else { player.removeNativeTrack(t); await db.removeTrack(t.id); }
-    state.library = state.library.filter((x) => x.id !== t.id);
-    player.forget(t.id);
+    if (t.device) await setInLibrary([t.id], false); // the file itself is never touched
+    else {
+      player.removeNativeTrack(t); await db.removeTrack(t.id);
+      state.library = state.library.filter((x) => x.id !== t.id);
+      player.forget(t.id);
+    }
     render();
   })];
+}
+
+// The last two folder names are enough to tell songs apart in the list; the whole path is in the song's menu.
+const folderOf = (t) => (t.path ? t.path.split(/[\\/]/).slice(0, -1).filter(Boolean).slice(-2).join(' › ') : '');
+let lastPicked = null; // for Shift+click ranges
+
+function scannedView() {
+  const desktop = !!window.mousikiDesktop?.scanMusic;
+  const head = h('div', { className: 'head' }, h('div', {}, h('h1', {}, 'Scanned songs'), h('p', { className: 'count', id: 'scan-count' })),
+    button(state.scanning ? 'Scanning…' : 'Scan now', () => scan({ ask: true, announce: true }), '', 'discover'));
+  const count = () => { head.querySelector('#scan-count').textContent = state.scanning ? 'Scanning…' : `${state.scanned.length} found · ${state.scanned.filter((t) => state.chosen.has(t.id)).length} in your library`; };
+  count();
+  if (!state.scanned.length) {
+    return [head, h('div', { className: 'welcome' }, empty(state.scanning ? 'Scanning' : 'Nothing scanned yet',
+      state.scanning ? 'Looking for music…' : desktop ? 'Scan this PC to list every song on it.' : 'Scan this device to list every song on it.',
+      button('Scan now', () => scan({ ask: true, announce: true }), 'primary', 'discover')))];
+  }
+  const actions = h('div', { className: 'row-actions pick-actions' });
+  const results = h('div');
+  const matching = () => {
+    const q = state.scanFilter.toLowerCase();
+    return [...state.scanned].sort(SORTS[state.sort][1]).filter((t) => (state.scanShow === 'all' || (state.scanShow === 'in') === state.chosen.has(t.id))
+      && (!q || `${t.title} ${t.artist} ${t.album} ${t.path || ''}`.toLowerCase().includes(q)));
+  };
+  const drawActions = (rows) => {
+    // Only what is on screen or matched by the search is acted on, never songs you cannot see listed.
+    const picked = rows.filter((t) => state.selected.has(t.id));
+    const toAdd = picked.filter((t) => !state.chosen.has(t.id)).map((t) => t.id);
+    const toRemove = picked.filter((t) => state.chosen.has(t.id)).map((t) => t.id);
+    const change = async (ids, on) => {
+      state.selected.clear();
+      await setInLibrary(ids, on);
+      toast(`${on ? 'Added' : 'Removed'} ${ids.length} ${ids.length === 1 ? 'song' : 'songs'}`);
+      render();
+    };
+    const all = button(`Select all (${rows.length})`, () => { for (const t of rows) state.selected.add(t.id); draw(); });
+    const none = button('Clear selection', () => { state.selected.clear(); draw(); });
+    const add = button(`Add to library (${toAdd.length})`, () => change(toAdd, true), 'primary', 'plus');
+    const remove = button(`Remove from library (${toRemove.length})`, () => change(toRemove, false));
+    all.disabled = !rows.length || picked.length === rows.length;
+    none.disabled = !picked.length;
+    add.disabled = !toAdd.length;
+    remove.disabled = !toRemove.length;
+    actions.replaceChildren(all, none, add, remove);
+  };
+  const row = (t, rows, i) => {
+    const box = h('input', { type: 'checkbox', className: 'pick', checked: state.selected.has(t.id), 'aria-label': `Select ${t.title}` });
+    const choose = (e, on) => {
+      const from = e.shiftKey ? rows.findIndex((x) => x.id === lastPicked) : -1;
+      for (const x of from < 0 ? [t] : rows.slice(Math.min(from, i), Math.max(from, i) + 1)) {
+        if (on) state.selected.add(x.id); else state.selected.delete(x.id);
+        const other = results.querySelector(`li[data-id="${CSS.escape(x.id)}"] .pick`);
+        if (other) other.checked = on;
+      }
+      lastPicked = t.id;
+      drawActions(rows);
+    };
+    box.addEventListener('click', (e) => choose(e, box.checked));
+    const li = h('li', { className: t.id === player.current?.id ? 'active' : '', 'data-id': t.id }, box,
+      h('button', { type: 'button', className: 'item', onclick: (e) => choose(e, !state.selected.has(t.id)) }, artBox(t.art),
+        metaBox(t.title, [t.artist || 'Unknown artist', folderOf(t)].filter(Boolean).join(' · '))),
+      state.chosen.has(t.id) && h('span', { className: 'tag' }, 'In library'),
+      iconBtn('play', `Play ${t.title}`, () => player.setQueue(rows, i)),
+      iconBtn('more', `Options for ${t.title}`, () => trackMenu(t, [button(state.chosen.has(t.id) ? 'Remove from library' : 'Add to library',
+        async () => { dialog.close(); await setInLibrary([t.id], !state.chosen.has(t.id)); render(); })])));
+    if (!t.art) { li._track = t; artWatcher?.observe(li); }
+    return li;
+  };
+  const draw = () => {
+    const rows = matching();
+    const shown = rows.slice(0, state.limit);
+    results.replaceChildren(shown.length ? h('ul', { className: 'list scanned' }, shown.map((t, i) => row(t, rows, i))) : h('p', { className: 'muted' }, 'No matches'));
+    if (rows.length > state.limit) results.append(button('Show more', () => { state.limit += 200; draw(); }));
+    drawActions(rows);
+    count();
+  };
+  draw();
+  return [head,
+    h('div', { className: 'search' }, h('input', { className: 'field', id: 'search', type: 'search', placeholder: 'Search by name or folder', 'aria-label': 'Search scanned songs', value: state.scanFilter,
+      oninput: (e) => { state.scanFilter = e.target.value; state.limit = 200; draw(); } })),
+    h('div', { className: 'chips', role: 'group', 'aria-label': 'Show' }, [['all', 'All'], ['out', 'Not in library'], ['in', 'In library']].map(([key, label]) =>
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(state.scanShow === key), onclick: () => { state.scanShow = key; state.limit = 200; render(); } }, label))),
+    h('div', { className: 'chips', role: 'group', 'aria-label': 'Sort by' }, Object.entries(SORTS).map(([key, [label]]) =>
+      h('button', { type: 'button', className: 'chip', 'aria-pressed': String(state.sort === key), onclick: () => { state.sort = key; db.set('sort', key); render(); } }, label))),
+    actions, results];
 }
 
 function libraryView() {
@@ -323,6 +433,11 @@ function libraryView() {
   const desktop = !!window.mousikiDesktop?.chooseMusicFolders;
   const scanButton = (cls) => button(state.scanning ? 'Scanning…' : desktop ? 'Add folders' : 'Scan device',
     () => scan({ ask: true, choose: desktop, announce: true }), cls, 'discover');
+  if (!sorted.length && state.scanned.length) {
+    return [h('h1', {}, 'Your music'), h('div', { className: 'welcome' }, empty('Pick your songs',
+      `${state.scanned.length} scanned ${state.scanned.length === 1 ? 'song is' : 'songs are'} waiting. Choose which ones go in your library.`,
+      button('Choose songs', () => go('scanned'), 'primary', 'scanned'), button('Add music', pickFiles, '', 'plus'), button('Try radio', () => go('radio'), '', 'radio')))];
+  }
   if (!sorted.length) {
     const text = state.scanning ? desktop ? 'Looking for music in your folders…' : 'Looking for music on this device…'
       : state.denied ? 'Allow music access to list the songs on this device.'
@@ -648,8 +763,7 @@ function settingsView() {
     canScan() && section('Music on this device',
       h('label', { className: 'switch' }, 'Scan automatically', h('input', { type: 'checkbox', checked: state.autoScan,
         onchange: (e) => { state.autoScan = e.target.checked; db.set('autoScan', state.autoScan); if (state.autoScan) scan({ ask: true }); } })),
-      h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'),
-        state.hidden.length > 0 && button(`Show ${state.hidden.length} hidden`, async () => { state.hidden = []; await db.set('hidden', []); await scan({ announce: true }); })),
+      h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'), button('Choose songs', () => go('scanned'))),
       h('p', { className: 'muted' }, window.mousikiDesktop ? 'Looks through all folders and drives on this PC.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
     section('Radio', state.hiddenRadio.length
       ? h('div', { className: 'row-actions' }, button(`Show ${state.hiddenRadio.length} hidden ${state.hiddenRadio.length === 1 ? 'station' : 'stations'}`, async () => { state.hiddenRadio = []; await db.set('hiddenRadio', []); render(); }))
@@ -676,7 +790,7 @@ function settingsView() {
       h('p', { className: 'muted' }, 'Keys: Space play/pause · arrows move · Ctrl+←/→ skip · / search · Esc back')))];
 }
 
-const VIEWS = { library: ['Library', libraryView], radio: ['Radio', radioView], discover: ['Discover', discoverView], favorites: ['Favorites', favoritesView], settings: ['Settings', settingsView] };
+const VIEWS = { library: ['Library', libraryView], ...(canScan() ? { scanned: ['Scanned', scannedView] } : {}), radio: ['Radio', radioView], discover: ['Discover', discoverView], favorites: ['Favorites', favoritesView], settings: ['Settings', settingsView] };
 const ICONS = { favorites: 'heart' };
 
 function renderNav() {
@@ -715,6 +829,11 @@ function repeatButton(after) {
     player.repeat === 'one' && h('small', { 'aria-hidden': 'true' }, '1'));
 }
 
+// The volume slider with its symbol. The mouse wheel over either one changes the volume.
+const volumeControl = (cls = '') => h('label', { className: `vol ${cls}`, title: 'Volume: drag, or scroll the mouse wheel',
+  onwheel: (e) => { e.preventDefault(); if (e.deltaY) player.setVolume(Math.round((player.volume + (e.deltaY < 0 ? 0.05 : -0.05)) * 100) / 100); } },
+  icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) }));
+
 // The bottom bar. Wide screens (PC, TV, tablet) get every control; phones keep play and next.
 const sleepActive = () => !!(player.sleepAt || player.sleepAfterTrack);
 const sleepButton = () => iconBtn('moon', 'Sleep timer', () => sheet('Sleep timer', sleepControls()), sleepActive() ? 'on' : '');
@@ -733,9 +852,9 @@ function renderMini() {
       wide(iconBtn('prev', 'Previous', () => player.prev())),
       playButton(), iconBtn('next', 'Next', () => player.next()),
       wide(repeatButton(renderMini))),
-    h('div', { className: 'quick' }, sleepButton(), likeButton(t),
+    h('div', { className: 'quick' }, wide(iconBtn('mic', 'Show lyrics', () => openLyrics())), sleepButton(), likeButton(t),
       window.mousikiDesktop?.player && iconBtn('miniplayer', 'Open Miniplayer', () => window.mousikiDesktop.player.open())),
-    canSetVolume ? h('label', { className: 'vol wide' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) })) : '',
+    canSetVolume ? volumeControl('wide') : '',
     h('span', { className: 'bar' }));
   // Redrawing must not throw away the keyboard or TV remote focus.
   if (focused) {
@@ -763,7 +882,7 @@ function closeLyrics() {
   lyricsOpen = false;
   lyricsSheet.classList.remove('open');
   lyricsSheet.inert = true;
-  now.querySelector('[aria-label="Lyrics"]')?.focus();
+  (now.hidden ? mini.querySelector('[aria-label="Show lyrics"]') : now.querySelector('[aria-label="Lyrics"]'))?.focus();
   return true;
 }
 function renderLyrics() {
@@ -795,7 +914,7 @@ function renderNow() {
         iconBtn('prev', 'Previous', () => player.prev()), playButton(), iconBtn('next', 'Next', () => player.next()),
         repeatButton(renderNow)),
       // Phones control volume with hardware buttons (and iOS ignores page volume).
-      !/Android/i.test(navigator.userAgent) && canSetVolume && h('label', { className: 'vol' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) }))),
+      !/Android/i.test(navigator.userAgent) && canSetVolume && volumeControl()),
     h('div', { className: 'chips', style: 'justify-content:center' },
       h('button', { type: 'button', className: 'chip', 'aria-label': 'Lyrics', 'aria-pressed': String(wideNow() && panel === 'lyrics'), onclick: () => { if (wideNow()) { panel = 'lyrics'; renderNow(); loadLyrics(); } else openLyrics(); } }, 'Lyrics'),
       h('button', { type: 'button', className: 'chip', 'aria-pressed': String(panel === 'queue'), onclick: () => { panel = panel === 'queue' ? 'lyrics' : 'queue'; renderNow(); } }, 'Up next'),),
@@ -844,8 +963,8 @@ function updateTime() {
   const d = player.duration, ratio = d ? player.time / d : 0;
   const bar = mini.querySelector('.bar');
   if (bar) bar.style.transform = `scaleX(${ratio})`;
-  if (now.hidden) return;
-  const seek = $('#seek');
+  if (now.hidden && !lyricsOpen) return;
+  const seek = now.hidden ? null : $('#seek');
   if (seek) {
     seek.disabled = !d;
     seek.value = Math.round(ratio * 1000);
@@ -857,7 +976,7 @@ function updateTime() {
     while (i + 1 < lyrics.synced.length && lyrics.synced[i + 1].time <= player.time + 0.2) i++;
     if (i !== lyricLine) {
       lyricLine = i;
-      const box = $('#lyrics');
+      const box = (lyricsOpen ? lyricsSheet : now).querySelector('.lyrics');
       if (!box) return;
       [...box.children].forEach((el, n) => el.classList.toggle('on', n === i));
       const on = box.children[i];
@@ -897,8 +1016,21 @@ player.addEventListener('state', () => { document.body.classList.toggle('playing
 player.addEventListener('bitperfect', () => document.querySelectorAll('.bit-perfect').forEach((el) => { if (player.bitPerfectNote) el.textContent = player.bitPerfectNote; }));
 player.addEventListener('queue', () => { if (!now.hidden && panel === 'queue') renderNow(); });
 player.addEventListener('time', updateTime);
+player.addEventListener('volume', () => document.querySelectorAll('input[aria-label="Volume"]').forEach((el) => { el.value = Math.round(player.volume * 100); }));
 player.addEventListener('message', (e) => toast(e.detail));
-initDesktop({ player, isFav, toggleFav });
+// What the desktop mini player shows when its lyrics button is on.
+function miniLyrics() {
+  const t = player.current;
+  const say = (message) => ({ id: t?.id || '', message, synced: [], plain: '' });
+  if (!t) return say('Nothing playing');
+  if (t.type === 'radio') return say('Lyrics are not available for live radio');
+  if (!state.online && lyricsId !== t.id) return say('Online lookups are off');
+  if (lyricsId !== t.id) { loadLyrics(); return say('Looking for lyrics…'); }
+  if (lyrics === 'loading') return say('Looking for lyrics…');
+  if (!lyrics) return say('No lyrics found for this song');
+  return { id: t.id, message: '', synced: lyrics.synced, plain: lyrics.plain };
+}
+initDesktop({ player, isFav, toggleFav, lyrics: miniLyrics });
 
 // ---- Global events ----
 function back() {
@@ -960,16 +1092,24 @@ window.addEventListener('offline', () => toast('You are offline. Your own files 
 
 async function init() {
   try {
-    [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.hidden, state.sort, state.onlyLossless, state.preferLossless] = await Promise.all(
-      [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('hidden', []), db.get('sort', 'title'),
+    [state.library, state.favorites, state.playlists, state.online, state.autoScan, state.sort, state.onlyLossless, state.preferLossless] = await Promise.all(
+      [db.allTracks(), db.get('favorites', []), db.get('playlists', []), db.get('online', true), db.get('autoScan', true), db.get('sort', 'title'),
         db.get('onlyLossless', false), db.get('preferLossless', false)]);
     player.bitPerfect = await db.get('bitPerfect', false);
     state.hiddenRadio = await db.get('hiddenRadio', []);
     state.plView = await db.get('plView', 'list');
     player.log = []; // the playback log lasts until the app is closed
     db.set('playlog', []).catch(() => {}); // and drops what older versions kept
-    if (canScan()) mergeDevice(await db.get('deviceTracks', [])); // last scan, shown at once
-    await player.restore(state.library);
+    if (canScan()) {
+      let chosen = await db.get('chosen', null);
+      if (!chosen) { // first run of this version: keep what is in Favorites or a playlist
+        chosen = [...state.favorites, ...state.playlists.flatMap((p) => p.tracks)].filter((t) => t.id.startsWith('local:device:')).map((t) => t.id);
+        await db.set('chosen', chosen);
+      }
+      state.chosen = new Set(chosen);
+      applyScan(await db.get('deviceTracks', [])); // last scan, shown at once
+    }
+    await player.restore([...state.library, ...state.scanned.filter((t) => !state.chosen.has(t.id))]);
   } catch (e) {
     console.error(e);
     toast('Storage is unavailable (private browsing?). Nothing will be saved.');

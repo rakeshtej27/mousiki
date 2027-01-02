@@ -5,7 +5,7 @@ const path = require('path');
 
 const icon = (name) => nativeImage.createFromPath(path.join(__dirname, 'icons', `${name}.png`));
 
-let main = null, mini = null, state = { has: false }, thumbKey = '', taskbarReady = false, hoverTimer = null, hovering = false, registered = false;
+let main = null, mini = null, words = null, beforeLyrics = null, state = { has: false }, thumbKey = '', taskbarReady = false, hoverTimer = null, hovering = false, registered = false;
 
 const send = (name, value) => { if (main && !main.isDestroyed()) main.webContents.send('player-command', name, value); };
 const pushMini = () => { if (mini && !mini.isDestroyed()) mini.webContents.send('mini-state', state); };
@@ -15,12 +15,15 @@ function updateThumbar() {
   const { has, playing, liked, live } = state;
   const key = [has, playing, liked, live].join();
   if (key === thumbKey) return;
-  const button = (name, tooltip, command) => ({ tooltip, icon: icon(name), flags: has ? [] : ['disabled'], click: () => send(command) });
+  const button = (name, tooltip, command, value) => ({ tooltip, icon: icon(name), flags: has ? [] : ['disabled'], click: () => send(command, value) });
   const ok = main.setThumbarButtons([
     button(liked ? 'liked' : 'like', liked ? 'Remove favorite' : 'Add favorite', 'like'),
+    // The taskbar preview only takes buttons (no slider, no mouse wheel), so volume is a pair of steps.
+    button('voldown', 'Volume down', 'volume-step', -0.1),
     button('prev', 'Previous', 'prev'),
     button(playing ? 'pause' : 'play', playing ? 'Pause' : 'Play', 'toggle'),
     button('next', 'Next', 'next'),
+    button('volup', 'Volume up', 'volume-step', 0.1),
   ]);
   if (ok) thumbKey = key;
 }
@@ -67,9 +70,28 @@ function openMini() {
   window.once('ready-to-show', () => { window.show(); watchPointer(); });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (e) => e.preventDefault());
-  window.on('close', saveMini);
+  window.on('close', () => { if (beforeLyrics) fitLyrics(false); saveMini(); send('lyrics', false); });
   window.on('closed', () => { clearInterval(hoverTimer); mini = null; });
   window.loadURL('app://mousiki/_mini/index.html');
+}
+
+const SIZE = { minWidth: 280, maxWidth: 900, minHeight: 56, maxHeight: 820 };
+const clamp = (v, low, high) => Math.round(Math.min(high, Math.max(low, v)));
+
+// Lyrics need room: a small player grows while they are shown and returns to its size afterwards.
+function fitLyrics(on) {
+  if (!mini || mini.isDestroyed()) return;
+  const b = mini.getBounds();
+  if (on) {
+    if (b.width >= 320 && b.height >= 380) return;
+    beforeLyrics = b;
+    const area = screen.getDisplayMatching(b).workArea;
+    const width = Math.max(b.width, 320), height = Math.max(b.height, 420);
+    mini.setBounds({ width, height, x: clamp(b.x, area.x, area.x + area.width - width), y: clamp(b.y, area.y, area.y + area.height - height) });
+  } else if (beforeLyrics) {
+    mini.setBounds(beforeLyrics);
+    beforeLyrics = null;
+  }
 }
 
 function showMain() {
@@ -86,14 +108,17 @@ function register() {
   const fromMini = (e) => mini && !mini.isDestroyed() && e.sender === mini.webContents;
   ipcMain.on('mini-open', (e) => { if (fromMain(e)) openMini(); });
   ipcMain.on('player-state', (e, next) => { if (fromMain(e) && next) { state = next; updateThumbar(); pushMini(); } });
+  ipcMain.on('player-lyrics', (e, next) => { if (fromMain(e) && next) { words = next; if (mini && !mini.isDestroyed()) mini.webContents.send('mini-lyrics', words); } });
   ipcMain.on('mini-command', (e, name, value) => {
     if (!fromMini(e)) return;
-    if (name === 'ready') pushMini();
+    if (name === 'ready') { words = null; pushMini(); }
     else if (name === 'close') mini.close();
     else if (name === 'resize' && Array.isArray(value) && value.every(Number.isFinite)) {
       const { x, y } = mini.getBounds();
-      mini.setBounds({ x, y, width: Math.round(Math.min(700, Math.max(260, value[0]))), height: Math.round(Math.min(820, Math.max(300, value[1]))) });
+      beforeLyrics = null; // a size you chose yourself is kept
+      mini.setBounds({ x, y, width: clamp(value[0], SIZE.minWidth, SIZE.maxWidth), height: clamp(value[1], SIZE.minHeight, SIZE.maxHeight) });
     }
+    else if (name === 'lyrics') { fitLyrics(!!value); send('lyrics', !!value); }
     else if (name === 'share') clipboard.writeText([state.artist, state.title].filter(Boolean).join(' - '));
     else if (name === 'menu') {
       Menu.buildFromTemplate([

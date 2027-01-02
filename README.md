@@ -10,7 +10,8 @@ A music player for phones, tablets, computers and TVs. One codebase, no accounts
 - **Match wallpaper:** Windows, Linux (GNOME, KDE) and macOS read the desktop wallpaper; Android 12+ uses the system's wallpaper-derived color; anywhere else (iPhone, iPad, browser, older TVs) choose a picture.
 - **Swipe:** optional (Settings), left for next and right for previous, on the player or anywhere. Lock screens use the system buttons; apps cannot read gestures there.
 - **Playback:** queue, shuffle, repeat, synced lyrics, equalizer (your own files), sleep timer (up to 12 hours, or end of the current song, with fade-out), resumes where you left off.
-- **Desktop mini player:** a pop-out window you can drag, resize and keep on top, with controls that appear on hover. On Windows the taskbar preview has favorite, previous, play/pause and next buttons.
+- **Desktop mini player:** a pop-out window that becomes a tall card, a medium strip or a one-line bar as you resize it, with an upright volume slider (hover or mouse wheel) and lyrics. On Windows the taskbar preview has favorite, volume down and up, previous, play/pause and next buttons.
+- **Scanned songs:** a scan lists every song it finds under Scanned; you choose which ones go in the library.
 
 ## Platforms
 

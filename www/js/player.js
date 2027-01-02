@@ -542,7 +542,7 @@ export class Player extends EventTarget {
     this.save();
   }
   cycleRepeat() { this.repeat = { off: 'all', all: 'one', one: 'off' }[this.repeat]; this.save(); }
-  setVolume(v) { this.volume = Math.max(0, Math.min(1, v)); this.#volume(this.volume); this.save(); }
+  setVolume(v) { this.volume = Math.max(0, Math.min(1, v)); this.#volume(this.volume); this.save(); this.emit('volume'); }
   /** Stop after a number of minutes (up to 12 hours). 0 turns the timer off. */
   setSleep(minutes) {
     minutes = clampMinutes(minutes);

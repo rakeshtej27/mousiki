@@ -55,7 +55,22 @@ else {
       return net.fetch(pathToFileURL(file).toString());
     });
     ipcMain.handle('wallpaper', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? readWallpaper() : null));
-    ipcMain.handle('scan-music', (event) => (event.senderFrame?.url.startsWith('app://mousiki/') ? library.scanComputer({ music: app.getPath('music'), home: app.getPath('home') }) : []));
+    const indexFile = path.join(app.getPath('userData'), 'scan-index.json');
+    try { library.restore(JSON.parse(fs.readFileSync(indexFile, 'utf8'))); } catch { /* nothing scanned yet */ }
+    ipcMain.handle('scan-music', async (event) => {
+      if (!event.senderFrame?.url.startsWith('app://mousiki/')) return [];
+      const songs = await library.scanComputer({ music: app.getPath('music'), home: app.getPath('home') });
+      try { fs.writeFileSync(indexFile, JSON.stringify(library.index())); } catch { /* the next start scans again */ }
+      return songs;
+    });
+    // Reveals a song in the file manager: a scanned song by its id, an imported one by the path it came from.
+    ipcMain.handle('show-file', (event, ref) => {
+      if (!event.senderFrame?.url.startsWith('app://mousiki/') || typeof ref !== 'string') return false;
+      const file = library.pathOf(ref) || (library.TYPES[path.extname(ref).toLowerCase()] ? ref : '');
+      if (!file || !fs.existsSync(file)) return false;
+      shell.showItemInFolder(path.normalize(file));
+      return true;
+    });
     // Many radio stations and playlists do not send CORS headers; without them the page cannot read HLS streams.
     session.defaultSession.webRequest.onHeadersReceived((details, done) => {
       const headers = details.responseHeaders || {};
@@ -66,7 +81,7 @@ else {
       }
       done({ responseHeaders: headers });
     });
-    session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(permission === 'persistent-storage' || permission === 'fullscreen'));
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, done) => done(permission === 'persistent-storage' || permission === 'fullscreen' || permission === 'clipboard-sanitized-write'));
     if (process.platform !== 'darwin') Menu.setApplicationMenu(null);
     createWindow();
     app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
