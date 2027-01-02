@@ -1,6 +1,11 @@
 #include "playerwindow.h"
 
+#include "glyphs.h"
+#include "miniplayer.h"
+#include "winthumbbar.h"
+
 #include <QApplication>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDateTime>
@@ -21,7 +26,6 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPixmap>
 #include <QRandomGenerator>
 #include <QSignalBlocker>
@@ -41,27 +45,13 @@
 #include <QUrl>
 #include <QSettings>
 #include <QStandardItemModel>
+#include <QScreen>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStorageInfo>
-#include <QStyle>
 #include <QtConcurrent/QtConcurrentRun>
 #include <algorithm>
-#include <cstring>
-#include <iterator>
 #include <limits>
-
-#ifdef Q_OS_WIN
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <commctrl.h>
-#include <shobjidl.h>
-#endif
 
 namespace {
 const QStringList audioExtensions = {"mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "aif", "aiff", "alac", "mp4", "wma"};
@@ -121,63 +111,6 @@ QStringList scanAudioFiles(const QStringList &roots)
     return found;
 }
 
-QString formatPlaybackTime(qint64 milliseconds)
-{
-    const qint64 seconds = qMax<qint64>(0, milliseconds) / 1000;
-    if (seconds >= 3600)
-        return QString("%1:%2:%3").arg(seconds / 3600).arg((seconds / 60) % 60, 2, 10, QChar('0')).arg(seconds % 60, 2, 10, QChar('0'));
-    return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
-}
-
-#ifdef Q_OS_WIN
-HICON taskbarIcon(const QStyle::StandardPixmap standardPixmap)
-{
-    const QPixmap pixmap = QApplication::style()->standardIcon(standardPixmap).pixmap(32, 32);
-    const QImage image = pixmap.toImage().convertToFormat(QImage::Format_ARGB32);
-    if (image.isNull()) return nullptr;
-
-    BITMAPINFO bitmapInfo{};
-    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmapInfo.bmiHeader.biWidth = image.width();
-    bitmapInfo.bmiHeader.biHeight = -image.height();
-    bitmapInfo.bmiHeader.biPlanes = 1;
-    bitmapInfo.bmiHeader.biBitCount = 32;
-    bitmapInfo.bmiHeader.biCompression = BI_RGB;
-
-    void *pixels = nullptr;
-    HBITMAP colorBitmap = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    if (!colorBitmap || !pixels) {
-        if (colorBitmap) DeleteObject(colorBitmap);
-        return nullptr;
-    }
-    std::memcpy(pixels, image.constBits(), static_cast<size_t>(image.sizeInBytes()));
-    HBITMAP maskBitmap = CreateBitmap(image.width(), image.height(), 1, 1, nullptr);
-    if (!maskBitmap) {
-        DeleteObject(colorBitmap);
-        return nullptr;
-    }
-
-    ICONINFO iconInfo{};
-    iconInfo.fIcon = TRUE;
-    iconInfo.hbmColor = colorBitmap;
-    iconInfo.hbmMask = maskBitmap;
-    const HICON icon = CreateIconIndirect(&iconInfo);
-    DeleteObject(colorBitmap);
-    DeleteObject(maskBitmap);
-    return icon;
-}
-
-void setThumbnailButton(THUMBBUTTON &button, const UINT id, const HICON icon,
-                        const QString &tooltip, const bool enabled)
-{
-    button.dwMask = THB_ICON | THB_TOOLTIP | THB_FLAGS;
-    button.iId = id;
-    button.hIcon = icon;
-    button.dwFlags = enabled ? THBF_ENABLED : THBF_DISABLED;
-    const int copied = tooltip.left(static_cast<int>(std::size(button.szTip)) - 1).toWCharArray(button.szTip);
-    button.szTip[qMax(0, copied)] = L'\0';
-}
-#endif
 }
 
 PlayerWindow::PlayerWindow(QWidget *parent)
@@ -225,9 +158,9 @@ PlayerWindow::PlayerWindow(QWidget *parent)
         const QString artist = metadata.stringValue(QMediaMetaData::ContributingArtist);
         if (!title.isEmpty()) nowTitle->setText(title);
         if (!artist.isEmpty()) nowArtist->setText(artist);
-        miniArtworkImage = metadata.value(QMediaMetaData::CoverArtImage).value<QImage>();
-        updateMiniArtwork();
-        updateMiniPlayerUi();
+        coverArt = metadata.value(QMediaMetaData::CoverArtImage).value<QImage>();
+        if (coverArt.isNull()) coverArt = metadata.value(QMediaMetaData::ThumbnailImage).value<QImage>();
+        updatePlaybackUi();
     });
     connect(player, &QMediaPlayer::mediaStatusChanged, this, [this](QMediaPlayer::MediaStatus status) {
         if (status != QMediaPlayer::EndOfMedia) return;
@@ -285,107 +218,63 @@ PlayerWindow::PlayerWindow(QWidget *parent)
     buildUi();
     buildMiniPlayer();
 #ifdef Q_OS_WIN
-    taskbarButtonCreatedMessage = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    thumbBar = new winthumb::ThumbBar(reinterpret_cast<void *>(winId()), [this](winthumb::Button which) {
+        switch (which) {
+        case winthumb::Like: toggleCurrentFavorite(); break;
+        case winthumb::Previous: playPrevious(); break;
+        case winthumb::PlayPause:
+            if (player->playbackState() == QMediaPlayer::PlayingState) player->pause();
+            else playCurrent();
+            break;
+        case winthumb::Next: playNext(); break;
+        default: break;
+        }
+    });
+    updateTaskbarControls();
 #endif
     if (autoScan) scanLibrary();
 }
 
 PlayerWindow::~PlayerWindow()
 {
+    delete mini;
 #ifdef Q_OS_WIN
-    if (taskbar) taskbar->Release();
-    for (const quintptr icon : taskbarIcons) if (icon) DestroyIcon(reinterpret_cast<HICON>(icon));
-    if (taskbarComInitialized) CoUninitialize();
+    delete thumbBar;
 #endif
 }
 
 bool PlayerWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
 {
 #ifdef Q_OS_WIN
-    Q_UNUSED(eventType);
-    auto *nativeMessage = static_cast<MSG *>(message);
-    if (!nativeMessage) return false;
-
-    if (taskbarButtonCreatedMessage && nativeMessage->message == taskbarButtonCreatedMessage) {
-        initializeTaskbarControls();
+    if (thumbBar && message && thumbBar->handleNativeEvent(message)) {
         if (result) *result = 0;
         return true;
     }
-
-    if (nativeMessage->message == WM_COMMAND && HIWORD(nativeMessage->wParam) == THBN_CLICKED) {
-        switch (LOWORD(nativeMessage->wParam)) {
-        case 1: playPrevious(); break;
-        case 2:
-            if (player->playbackState() == QMediaPlayer::PlayingState) player->pause();
-            else playCurrent();
-            break;
-        case 3: playNext(); break;
-        default: return QMainWindow::nativeEvent(eventType, message, result);
-        }
-        if (result) *result = 0;
-        return true;
-    }
-#else
-    Q_UNUSED(eventType);
-    Q_UNUSED(message);
-    Q_UNUSED(result);
 #endif
     return QMainWindow::nativeEvent(eventType, message, result);
-}
-
-void PlayerWindow::initializeTaskbarControls()
-{
-#ifdef Q_OS_WIN
-    if (taskbarButtonsAdded) return;
-
-    const HRESULT initResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (SUCCEEDED(initResult)) taskbarComInitialized = true;
-    else if (initResult != RPC_E_CHANGED_MODE) return;
-
-    if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&taskbar)))) {
-        taskbar = nullptr;
-        return;
-    }
-    if (FAILED(taskbar->HrInit())) {
-        taskbar->Release();
-        taskbar = nullptr;
-        return;
-    }
-
-    taskbarIcons = {
-        reinterpret_cast<quintptr>(taskbarIcon(QStyle::SP_MediaSkipBackward)),
-        reinterpret_cast<quintptr>(taskbarIcon(QStyle::SP_MediaPlay)),
-        reinterpret_cast<quintptr>(taskbarIcon(QStyle::SP_MediaPause)),
-        reinterpret_cast<quintptr>(taskbarIcon(QStyle::SP_MediaSkipForward))
-    };
-    if (std::any_of(taskbarIcons.cbegin(), taskbarIcons.cend(), [](quintptr icon) { return icon == 0; })) return;
-
-    THUMBBUTTON buttons[3]{};
-    setThumbnailButton(buttons[0], 1, reinterpret_cast<HICON>(taskbarIcons[0]), "Previous track", true);
-    setThumbnailButton(buttons[1], 2, reinterpret_cast<HICON>(taskbarIcons[1]), "Play", false);
-    setThumbnailButton(buttons[2], 3, reinterpret_cast<HICON>(taskbarIcons[3]), "Next track", false);
-    if (SUCCEEDED(taskbar->ThumbBarAddButtons(reinterpret_cast<HWND>(winId()), 3, buttons))) {
-        taskbarButtonsAdded = true;
-        updateTaskbarControls();
-    }
-#endif
 }
 
 void PlayerWindow::updateTaskbarControls()
 {
 #ifdef Q_OS_WIN
-    if (!taskbarButtonsAdded || !taskbar || taskbarIcons.size() != 4) return;
-    const bool hasCurrentTrack = songIndex >= 0 && songIndex < queue.size();
-    const bool isPlaying = player->playbackState() == QMediaPlayer::PlayingState;
-    const bool canGoNext = hasCurrentTrack && (songIndex + 1 < queue.size() || repeatMode == 1 || (shuffleEnabled && queue.size() > 1));
-    THUMBBUTTON buttons[3]{};
-    setThumbnailButton(buttons[0], 1, reinterpret_cast<HICON>(taskbarIcons[0]), "Previous track", hasCurrentTrack);
-    setThumbnailButton(buttons[1], 2,
-                       reinterpret_cast<HICON>(taskbarIcons[isPlaying ? 2 : 1]),
-                       isPlaying ? "Pause" : "Play", hasCurrentTrack);
-    setThumbnailButton(buttons[2], 3, reinterpret_cast<HICON>(taskbarIcons[3]), "Next track", canGoNext);
-    taskbar->ThumbBarUpdateButtons(reinterpret_cast<HWND>(winId()), 3, buttons);
+    if (!thumbBar) return;
+    const bool hasTrack = songIndex >= 0 && songIndex < queue.size() && !player->source().isEmpty();
+    const bool playing = player->playbackState() == QMediaPlayer::PlayingState;
+    const bool liked = hasTrack && favoritePaths.contains(trackKey(queue[songIndex]));
+    const bool canGoNext = hasTrack && (songIndex + 1 < queue.size() || repeatMode == 1 || (shuffleEnabled && queue.size() > 1));
+    const int size = qMax(16, qRound(16 * devicePixelRatioF()));
+    auto icon = [size](glyphs::Kind kind, bool enabled) {
+        const QImage image = glyphs::render(kind, size, enabled ? QColor(Qt::white) : QColor(255, 255, 255, 90)).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        winthumb::Image out;
+        out.size = image.width();
+        out.bgra.assign(image.constBits(), image.constBits() + image.sizeInBytes());
+        return out;
+    };
+    thumbBar->set(winthumb::Like, icon(liked ? glyphs::Kind::CheckCircle : glyphs::Kind::AddCircle, hasTrack),
+                  liked ? L"Remove from favorites" : L"Add to favorites", hasTrack);
+    thumbBar->set(winthumb::Previous, icon(glyphs::Kind::Previous, hasTrack), L"Previous", hasTrack);
+    thumbBar->set(winthumb::PlayPause, icon(playing ? glyphs::Kind::Pause : glyphs::Kind::Play, hasTrack), playing ? L"Pause" : L"Play", hasTrack);
+    thumbBar->set(winthumb::Next, icon(glyphs::Kind::Next, canGoNext), L"Next", canGoNext);
 #endif
 }
 
@@ -479,8 +368,8 @@ void PlayerWindow::buildUi()
     auto *repeat = button("↻"); repeat->setObjectName("transportButton"); repeat->setCheckable(true); repeat->setToolTip("Repeat off");
     repeatButton = repeat;
     auto *fav = button("♡"); fav->setObjectName("transportButton"); fav->setAccessibleName("Favorite current track");
-    auto *mini = button("▣"); mini->setObjectName("transportButton"); mini->setAccessibleName("Open mini player"); mini->setToolTip("Open mini player");
-    controls->addWidget(previous); controls->addWidget(play); controls->addWidget(next); controls->addWidget(repeat); controls->addWidget(fav); controls->addStretch(); controls->addWidget(mini);
+    auto *miniButton = button("▣"); miniButton->setObjectName("transportButton"); miniButton->setAccessibleName("Open mini player"); miniButton->setToolTip("Open mini player");
+    controls->addWidget(previous); controls->addWidget(play); controls->addWidget(next); controls->addWidget(repeat); controls->addWidget(fav); controls->addStretch(); controls->addWidget(miniButton);
     volume = new QSlider(Qt::Horizontal); volume->setRange(0, 100); volume->setValue(80); volume->setFixedWidth(130); controls->addWidget(new QLabel("Volume")); controls->addWidget(volume);
     bar->addLayout(controls); outer->addWidget(playerPanel);
     setCentralWidget(root);
@@ -490,7 +379,7 @@ void PlayerWindow::buildUi()
     connect(next, &QPushButton::clicked, this, &PlayerWindow::playNext);
     connect(repeat, &QPushButton::clicked, this, &PlayerWindow::cycleRepeat);
     connect(fav, &QPushButton::clicked, this, [this] { if (songIndex >= 0 && songIndex < queue.size()) toggleFavorite(queue[songIndex]); });
-    connect(mini, &QPushButton::clicked, this, [this] { updateMiniPlayerUi(); miniPlayerWindow->show(); miniPlayerWindow->raise(); miniPlayerWindow->activateWindow(); });
+    connect(miniButton, &QPushButton::clicked, this, &PlayerWindow::showMiniPlayer);
     connect(volume, &QSlider::valueChanged, this, [this](int value) { if (!fadeOut) audio->setVolume(value / 100.0f); });
     statusBar()->showMessage("Local music stays on this computer.");
 }
@@ -506,93 +395,61 @@ QWidget *PlayerWindow::buildLibraryPage()
 
 void PlayerWindow::buildMiniPlayer()
 {
-    miniPlayerWindow = new QWidget(this, Qt::Tool | Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowStaysOnTopHint);
-    miniPlayerWindow->setObjectName("miniPlayerWindow");
-    miniPlayerWindow->setAttribute(Qt::WA_StyledBackground);
-    miniPlayerWindow->setStyleSheet(styleSheet());
-    miniPlayerWindow->setWindowTitle("mousikí mini player");
-    miniPlayerWindow->setMinimumSize(330, 430);
-    miniPlayerWindow->resize(360, 480);
-
-    auto *layout = new QVBoxLayout(miniPlayerWindow);
-    layout->setContentsMargins(18, 14, 18, 16);
-    layout->setSpacing(10);
-
-    auto *heading = new QLabel("Now playing");
-    heading->setObjectName("miniHeading");
-    layout->addWidget(heading);
-
-    miniArtwork = new QLabel;
-    miniArtwork->setObjectName("miniArtwork");
-    miniArtwork->setAlignment(Qt::AlignCenter);
-    miniArtwork->setFixedSize(236, 236);
-    miniArtwork->setText("♫");
-    miniArtwork->setStyleSheet("font-size: 72px; font-weight: 600;");
-    layout->addWidget(miniArtwork, 0, Qt::AlignHCenter);
-
-    miniTitle = new QLabel("Nothing playing");
-    miniTitle->setObjectName("miniTitle");
-    miniTitle->setStyleSheet("font-size: 20px; font-weight: 700;");
-    miniTitle->setWordWrap(true);
-    layout->addWidget(miniTitle);
-
-    miniArtist = new QLabel("Choose a song or station");
-    miniArtist->setObjectName("mutedLabel");
-    miniArtist->setWordWrap(true);
-    layout->addWidget(miniArtist);
-
-    auto *timeline = new QHBoxLayout;
-    miniPosition = new QLabel("0:00");
-    miniPosition->setObjectName("mutedLabel");
-    miniDuration = new QLabel("0:00");
-    miniDuration->setObjectName("mutedLabel");
-    timeline->addWidget(miniPosition);
-    miniSeek = new QSlider(Qt::Horizontal);
-    miniSeek->setRange(0, 0);
-    miniSeek->setEnabled(false);
-    timeline->addWidget(miniSeek, 1);
-    timeline->addWidget(miniDuration);
-    layout->addLayout(timeline);
-    connect(miniSeek, &QSlider::sliderMoved, player, [this](int position) { player->setPosition(position); });
-
-    auto *controls = new QHBoxLayout;
-    controls->setSpacing(4);
-    miniShuffleButton = button("⤨");
-    miniShuffleButton->setObjectName("transportButton");
-    miniShuffleButton->setCheckable(true);
-    miniShuffleButton->setAccessibleName("Shuffle");
-    miniShuffleButton->setToolTip("Shuffle off");
-    auto *previous = button("⏮");
-    previous->setObjectName("transportButton");
-    previous->setAccessibleName("Previous track");
-    miniPlayButton = button("▶");
-    miniPlayButton->setObjectName("playButton");
-    miniPlayButton->setAccessibleName("Play or pause");
-    auto *next = button("⏭");
-    next->setObjectName("transportButton");
-    next->setAccessibleName("Next track");
-    miniRepeatButton = button("↻");
-    miniRepeatButton->setObjectName("transportButton");
-    miniRepeatButton->setCheckable(true);
-    miniRepeatButton->setAccessibleName("Repeat mode");
-    controls->addStretch();
-    controls->addWidget(miniShuffleButton);
-    controls->addWidget(previous);
-    controls->addWidget(miniPlayButton);
-    controls->addWidget(next);
-    controls->addWidget(miniRepeatButton);
-    controls->addStretch();
-    layout->addLayout(controls);
-
-    connect(miniShuffleButton, &QPushButton::clicked, this, &PlayerWindow::toggleShuffle);
-    connect(previous, &QPushButton::clicked, this, &PlayerWindow::playPrevious);
-    connect(miniPlayButton, &QPushButton::clicked, this, [this] {
+    mini = new MiniPlayer;
+    connect(mini, &MiniPlayer::previousRequested, this, &PlayerWindow::playPrevious);
+    connect(mini, &MiniPlayer::nextRequested, this, &PlayerWindow::playNext);
+    connect(mini, &MiniPlayer::playPauseRequested, this, [this] {
         if (player->playbackState() == QMediaPlayer::PlayingState) player->pause();
         else playCurrent();
     });
-    connect(next, &QPushButton::clicked, this, &PlayerWindow::playNext);
-    connect(miniRepeatButton, &QPushButton::clicked, this, &PlayerWindow::cycleRepeat);
+    connect(mini, &MiniPlayer::shuffleRequested, this, &PlayerWindow::toggleShuffle);
+    connect(mini, &MiniPlayer::repeatRequested, this, &PlayerWindow::cycleRepeat);
+    connect(mini, &MiniPlayer::likeRequested, this, &PlayerWindow::toggleCurrentFavorite);
+    connect(mini, &MiniPlayer::shareRequested, this, &PlayerWindow::copySongName);
+    connect(mini, &MiniPlayer::seekRequested, player, [this](qint64 ms) { player->setPosition(ms); });
+    connect(mini, &MiniPlayer::muteRequested, this, [this] { audio->setMuted(!audio->isMuted()); });
+    connect(audio, &QAudioOutput::mutedChanged, this, [this] { updateMiniPlayerUi(); });
+    connect(mini, &MiniPlayer::closeRequested, mini, &QWidget::hide);
+    connect(mini, &MiniPlayer::mainWindowRequested, this, [this] {
+        setWindowState(windowState() & ~Qt::WindowMinimized);
+        show(); raise(); activateWindow();
+    });
+    applyTheme(themeName);   // gives the mini player the theme's colours
     updateMiniPlayerUi();
+}
+
+void PlayerWindow::showMiniPlayer()
+{
+    updateMiniPlayerUi();
+    if (!mini->property("placed").toBool()) {   // first time: near the bottom right of the main window's screen
+        const QRect area = screen()->availableGeometry();
+        mini->move(area.right() - mini->width() - 24, area.bottom() - mini->height() - 24);
+        mini->setProperty("placed", true);
+    }
+    mini->show(); mini->raise(); mini->activateWindow();
+}
+
+void PlayerWindow::loadFolderCover(const QString &songPath)
+{
+    coverFromFolder.clear();
+    const QDir folder = QFileInfo(songPath).absoluteDir();
+    for (const char *name : {"cover.jpg", "cover.png", "folder.jpg", "front.jpg"})
+        if (folder.exists(name)) { coverFromFolder = folder.filePath(name); return; }
+}
+
+void PlayerWindow::toggleCurrentFavorite()
+{
+    if (songIndex < 0 || songIndex >= queue.size()) return;
+    toggleFavorite(queue[songIndex]);
+}
+
+void PlayerWindow::copySongName()
+{
+    if (songIndex < 0 || songIndex >= queue.size()) return;
+    const auto metadata = player->metaData();
+    const QString artist = metadata.stringValue(QMediaMetaData::ContributingArtist);
+    QApplication::clipboard()->setText(artist.isEmpty() ? nowTitle->text() : artist + " - " + nowTitle->text());
+    statusBar()->showMessage("Song name copied", 3000);
 }
 
 QWidget *PlayerWindow::buildRadioPage()
@@ -905,10 +762,6 @@ void PlayerWindow::applyTheme(const QString &requestedTheme)
         QListWidget::item:selected, QTableWidget::item:selected { color: %2; background: %8; }
         QTableWidget { gridline-color: %4; }
         QHeaderView::section { color: %7; background: %3; border: none; padding: 9px; }
-        QWidget#miniPlayerWindow { color: %2; background: %3; border: 1px solid %4; border-radius: 16px; }
-        QLabel#miniArtwork { color: %5; background: %6; border: 1px solid %4; border-radius: 16px; }
-        QLabel#miniHeading { color: %7; font-size: 12px; font-weight: 600; }
-        QLabel#miniTitle { color: %2; }
         QGroupBox { color: %2; background: %3; border: 1px solid %4; border-radius: 18px; margin-top: 9px; padding: 14px; font-weight: 600; }
         QGroupBox::title { subcontrol-origin: margin; left: 16px; padding: 0 6px; }
         QSlider::groove:horizontal { height: 5px; background: %4; border-radius: 3px; }
@@ -927,7 +780,7 @@ void PlayerWindow::applyTheme(const QString &requestedTheme)
         QMenu::item:selected { background: %8; }
     )").arg(p.background, p.text, p.surface, p.border, p.accent, p.input, p.muted, p.raised, p.onAccent);
     setStyleSheet(qss);
-    if (miniPlayerWindow) miniPlayerWindow->setStyleSheet(qss);
+    if (mini) mini->setColors(QColor(p.accent), QColor(p.text), QColor(p.muted), QColor(p.surface));
     if (themeSelect) {
         const QSignalBlocker blocker(themeSelect);
         themeSelect->setCurrentIndex(themeSelect->findData(key));
@@ -1112,8 +965,9 @@ void PlayerWindow::playCurrent()
 {
     if (songIndex < 0 || songIndex >= queue.size()) return;
     const auto track = queue[songIndex];
-    miniArtworkImage = QImage();
-    updateMiniArtwork();
+    coverArt = QImage();
+    if (!track.radio) loadFolderCover(track.path);
+    else coverFromFolder.clear();
     nowTitle->setText(track.title); nowArtist->setText(track.radio ? "Internet radio" : (track.artist.isEmpty() ? QFileInfo(track.path).absolutePath() : track.artist));
     player->setSource(track.radio ? QUrl(track.path) : QUrl::fromLocalFile(track.path));
     player->play(); updatePlaybackUi();
@@ -1138,59 +992,30 @@ void PlayerWindow::updatePlaybackUi()
 
 void PlayerWindow::updateMiniPlayerUi()
 {
-    if (!miniPlayerWindow) return;
-    const qint64 duration = player->duration();
-    const qint64 position = player->position();
-    if (miniTitle && nowTitle) miniTitle->setText(nowTitle->text());
-    if (miniArtist && nowArtist) miniArtist->setText(nowArtist->text());
-    if (miniSeek) {
-        const qint64 maxSliderValue = static_cast<qint64>(std::numeric_limits<int>::max());
-        miniSeek->setRange(0, static_cast<int>(qBound<qint64>(qint64(0), duration, maxSliderValue)));
-        miniSeek->setEnabled(duration > 0);
-        if (!miniSeek->isSliderDown()) miniSeek->setValue(static_cast<int>(qBound<qint64>(qint64(0), position, maxSliderValue)));
+    const bool hasTrack = songIndex >= 0 && songIndex < queue.size() && !player->source().isEmpty();
+    // The title bar text is what Windows shows above the taskbar preview.
+    const QString artist = hasTrack ? player->metaData().stringValue(QMediaMetaData::ContributingArtist) : QString();
+    setWindowTitle(!hasTrack ? QString("mousiki") : artist.isEmpty() ? nowTitle->text() : artist + " - " + nowTitle->text());
+    if (!mini) return;
+    QImage cover = coverArt;
+    if (cover.isNull() && hasTrack && !coverFromFolder.isEmpty()) cover = coverArt = QImage(coverFromFolder);
+    if (mini->property("coverKey").toLongLong() != cover.cacheKey() || mini->title() != nowTitle->text() || mini->property("artist").toString() != nowArtist->text()) {
+        mini->setTrack(nowTitle->text(), nowArtist->text(), cover);
+        mini->setProperty("coverKey", cover.cacheKey());
+        mini->setProperty("artist", nowArtist->text());
     }
-    if (miniPosition) miniPosition->setText(formatPlaybackTime(position));
-    if (miniDuration) miniDuration->setText(formatPlaybackTime(duration));
-    const bool playing = player->playbackState() == QMediaPlayer::PlayingState;
-    if (miniPlayButton) {
-        miniPlayButton->setText(playing ? "Ⅱ" : "▶");
-        miniPlayButton->setToolTip(playing ? "Pause" : "Play");
-    }
-    if (miniShuffleButton) {
-        miniShuffleButton->setChecked(shuffleEnabled);
-        miniShuffleButton->setToolTip(shuffleEnabled ? "Shuffle on" : "Shuffle off");
-    }
-    if (miniRepeatButton) {
-        miniRepeatButton->setChecked(repeatMode != 0);
-        miniRepeatButton->setToolTip(QStringList{"Repeat off", "Repeat all", "Repeat one"}[repeatMode]);
-    }
+    mini->setActive(songIndex >= 0 && songIndex < queue.size());
+    mini->setDuration(player->duration());
+    mini->setPosition(player->position());
+    mini->setPlaying(player->playbackState() == QMediaPlayer::PlayingState);
+    mini->setMuted(audio->isMuted());
+    mini->setShuffle(shuffleEnabled);
+    mini->setRepeatMode(repeatMode);
+    mini->setLiked(songIndex >= 0 && songIndex < queue.size() && favoritePaths.contains(trackKey(queue[songIndex])));
     if (repeatButton) {
         repeatButton->setChecked(repeatMode != 0);
         repeatButton->setToolTip(QStringList{"Repeat off", "Repeat all", "Repeat one"}[repeatMode]);
     }
-}
-
-void PlayerWindow::updateMiniArtwork()
-{
-    if (!miniArtwork) return;
-    if (miniArtworkImage.isNull()) {
-        miniArtwork->setPixmap(QPixmap());
-        miniArtwork->setText("♫");
-        return;
-    }
-    const QSize size = miniArtwork->size();
-    const QImage scaled = miniArtworkImage.scaled(size, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-    const QRect crop((scaled.width() - size.width()) / 2, (scaled.height() - size.height()) / 2, size.width(), size.height());
-    QPixmap cover(size);
-    cover.fill(Qt::transparent);
-    QPainter painter(&cover);
-    painter.setRenderHint(QPainter::Antialiasing);
-    QPainterPath clip;
-    clip.addRoundedRect(QRectF(cover.rect()), 16, 16);
-    painter.setClipPath(clip);
-    painter.drawImage(QRect(0, 0, size.width(), size.height()), scaled, crop);
-    miniArtwork->setText(QString());
-    miniArtwork->setPixmap(cover);
 }
 
 void PlayerWindow::updateSleepUi()
@@ -1224,6 +1049,7 @@ void PlayerWindow::stopForTimer()
 {
     player->stop(); player->setSource(QUrl()); fadeTimer->stop(); sleepTimer->stop(); fadeOut = false; sleepDeadline = 0; timerSongIds.clear();
     audio->setVolume(volume->value() / 100.0f); timerStatus->setText("Sleep timer off"); nowTitle->setText("Sleep timer stopped playback"); nowArtist->setText("Your music is paused"); statusBar()->showMessage("Sleep timer stopped playback", 5000);
+    updateMiniPlayerUi(); updateTaskbarControls();
 }
 
 void PlayerWindow::playNext()
@@ -1313,6 +1139,7 @@ void PlayerWindow::toggleFavorite(const Track &track)
     const QString key = trackKey(track);
     if (favoritePaths.contains(key)) favoritePaths.remove(key); else favoritePaths.insert(key);
     QStringList persisted = favoritePaths.values(); std::sort(persisted.begin(), persisted.end()); QSettings().setValue("favorites", persisted); refreshFavorites();
+    updateMiniPlayerUi(); updateTaskbarControls();
 }
 
 void PlayerWindow::createPlaylist()
@@ -1340,6 +1167,7 @@ QString PlayerWindow::displayName(const QString &path) { const QString base = QF
 void PlayerWindow::closeEvent(QCloseEvent *event)
 {
     QSettings().setValue("library/folders", folders);
+    if (mini) mini->hide();
     event->accept();
 }
 

@@ -11,6 +11,12 @@ qt_add_executable(mousiki
     main.cpp
     playerwindow.cpp
     playerwindow.h
+    miniplayer.cpp
+    miniplayer.h
+    glyphs.cpp
+    glyphs.h
+    winthumbbar.cpp
+    winthumbbar.h
 )
 target_link_libraries(mousiki PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network Qt6::Concurrent)
 if(WIN32)

@@ -22,8 +22,9 @@ class QPushButton;
 class QCloseEvent;
 class QComboBox;
 class QWidget;
+class MiniPlayer;
 #ifdef Q_OS_WIN
-struct ITaskbarList3;
+namespace winthumb { class ThumbBar; }
 #endif
 
 class PlayerWindow final : public QMainWindow {
@@ -54,23 +55,14 @@ private:
     QLabel *scannedPath;
     QLabel *nowTitle;
     QLabel *nowArtist;
-    QWidget *miniPlayerWindow = nullptr;
-    QLabel *miniArtwork = nullptr;
-    QLabel *miniTitle = nullptr;
-    QLabel *miniArtist = nullptr;
-    QLabel *miniPosition = nullptr;
-    QLabel *miniDuration = nullptr;
+    MiniPlayer *mini = nullptr;   // has no parent, so it stays on screen when the main window is minimised
     QLabel *timerStatus;
     QSlider *seek;
-    QSlider *miniSeek = nullptr;
     QSlider *volume;
     QLineEdit *radioSearch;
     QFutureWatcher<QStringList> *scanWatcher;
     QVector<QPushButton *> eqPresetButtons;
     QPushButton *repeatButton = nullptr;
-    QPushButton *miniPlayButton = nullptr;
-    QPushButton *miniShuffleButton = nullptr;
-    QPushButton *miniRepeatButton = nullptr;
     QVector<QLabel *> eqGainLabels;
     QString eqPresetName = "Flat";
     QVector<QSlider *> eqSliders;
@@ -85,7 +77,6 @@ private:
     QVector<Track> libraryTracks;
     QVector<int> shuffleOrder;
     QStringList shuffleQueueKeys;
-    QImage miniArtworkImage;
     QStringList folders;
     QStringList scanRoots;
     QString currentPage = "Library";
@@ -100,12 +91,10 @@ private:
     qint64 fadeStarted = 0;
     int fadeDuration = 0;
     QStringList timerSongIds;
+    QImage coverArt;
+    QString coverFromFolder;   // cover.jpg next to the song, for files without embedded art
 #ifdef Q_OS_WIN
-    ITaskbarList3 *taskbar = nullptr;
-    QVector<quintptr> taskbarIcons;
-    quint32 taskbarButtonCreatedMessage = 0;
-    bool taskbarButtonsAdded = false;
-    bool taskbarComInitialized = false;
+    winthumb::ThumbBar *thumbBar = nullptr;
 #endif
 
     void buildUi();
@@ -130,9 +119,11 @@ private:
     void playPrevious();
     void updatePlaybackUi();
     void updateMiniPlayerUi();
-    void updateMiniArtwork();
+    void showMiniPlayer();
+    void loadFolderCover(const QString &songPath);
+    void toggleCurrentFavorite();
+    void copySongName();
     void updateTaskbarControls();
-    void initializeTaskbarControls();
     void updateSleepUi();
     void setSleepMinutes(int minutes);
     void setSleepAfterTrack();
