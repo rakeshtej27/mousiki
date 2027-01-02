@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; object-src 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mousikí mini player</title>
+<link rel="stylesheet" href="mini.css">
+</head>
+<body class="idle">
+<div id="back"></div>
+<header>
+  <button id="menu" title="Mini player options" aria-label="Mini player options"></button>
+  <span class="grip" aria-hidden="true"></span>
+  <button id="close" title="Close" aria-label="Close mini player"></button>
+</header>
+<main>
+  <div class="art">
+    <div id="cover"></div>
+    <div class="controls">
+      <button id="mute"></button>
+      <button id="shuffle"></button>
+      <button id="prev" title="Previous" aria-label="Previous"></button>
+      <button id="toggle"></button>
+      <button id="next" title="Next" aria-label="Next"></button>
+      <button id="repeat"></button>
+      <button id="share" title="Copy song name" aria-label="Copy song name"></button>
+    </div>
+  </div>
+</main>
+<div class="seekarea">
+  <div class="times"><span id="elapsed"></span><span id="total"></span></div>
+  <input id="seek" type="range" min="0" max="0" value="0" aria-label="Position">
+</div>
+<footer>
+  <div class="meta"><strong id="title"></strong><span id="artist"></span></div>
+  <button id="like"></button>
+</footer>
+<div id="resize" title="Resize" aria-hidden="true"></div>
+<script src="mini.js"></script>
+</body>
+</html>

@@ -7,6 +7,7 @@ import { readTags } from './tags.js';
 import { formatTime, formatMinutes, clampMinutes, nameFromFile } from './util.js';
 import { initKeys } from './nav.js';
 import { initScreen } from './screen.js';
+import { initDesktop } from './desktop.js';
 import { canScan, scanDevice, deviceArt, selfTest } from './device.js';
 import { VERSION } from './version.js';
 import { initSwipe, setSwipeMode, swipeMode } from './swipe.js';
@@ -31,6 +32,7 @@ function h(tag, props = {}, ...children) {
   return el;
 }
 const PATHS = {
+  miniplayer: 'M4 5h16v14H4zM12.500 12.500H17V16h-4.500z',
   library: 'M4 5v14M9 5v14M14 6l5 13', radio: 'M4 9h16v11H4zM7 9l10-5M15 14.5h.01M8 13v3', discover: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM15.5 8.500l-2 5-5 2 2-5z',
   heart: 'M12 20s-8-4.800-8-10.500A4.500 4.500 0 0 1 12 7a4.500 4.500 0 0 1 8 2.500C20 15.200 12 20 12 20z', settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
   play: 'M8 5l11 7-11 7z', pause: 'M8 5h2v14H8zM14 5h2v14h-2z', next: 'M6 6l9 6-9 6zM18 6v12', prev: 'M18 6l-9 6 9 6zM6 6v12',
@@ -283,7 +285,7 @@ async function scan({ ask = false, announce = false, choose = false } = {}) {
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && state.autoScan && Date.now() - lastScan > 15000) scan();
+  if (!document.hidden && state.autoScan && Date.now() - lastScan > (window.mousikiDesktop ? 30 * 60000 : 15000)) scan();
 });
 
 // ---- Views ----
@@ -318,7 +320,7 @@ function libraryView() {
     results.replaceChildren(rows.length ? trackList(rows.slice(0, state.limit), removeButton) : h('p', { className: 'muted' }, 'No matches'));
     if (rows.length > state.limit) results.append(button('Show more', () => { state.limit += 200; draw(); }));
   };
-  const desktop = !!window.mousikiDesktop;
+  const desktop = !!window.mousikiDesktop?.chooseMusicFolders;
   const scanButton = (cls) => button(state.scanning ? 'Scanning…' : desktop ? 'Add folders' : 'Scan device',
     () => scan({ ask: true, choose: desktop, announce: true }), cls, 'discover');
   if (!sorted.length) {
@@ -643,13 +645,12 @@ function settingsView() {
         h('button', { type: 'button', className: 'chip', 'aria-pressed': String(gains.every((g, i) => g === player.gains[i])),
           onclick: () => { player.setEq(true, gains); render(); } }, name))),
       ...eqRows, button('Reset', () => { player.setEq(player.eqOn, BANDS.map(() => 0)); render(); })),
-    canScan() && section(window.mousikiDesktop ? 'Music on this PC' : 'Music on this device',
+    canScan() && section('Music on this device',
       h('label', { className: 'switch' }, 'Scan automatically', h('input', { type: 'checkbox', checked: state.autoScan,
         onchange: (e) => { state.autoScan = e.target.checked; db.set('autoScan', state.autoScan); if (state.autoScan) scan({ ask: true }); } })),
-      h('div', { className: 'row-actions' }, window.mousikiDesktop && button('Add folders', () => scan({ choose: true, announce: true }), 'primary'),
-        button('Scan now', () => scan({ ask: true, announce: true }), window.mousikiDesktop ? '' : 'primary'),
+      h('div', { className: 'row-actions' }, button('Scan now', () => scan({ ask: true, announce: true }), 'primary'),
         state.hidden.length > 0 && button(`Show ${state.hidden.length} hidden`, async () => { state.hidden = []; await db.set('hidden', []); await scan({ announce: true }); })),
-      h('p', { className: 'muted' }, window.mousikiDesktop ? 'Scans your Music folder and any folders you add.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
+      h('p', { className: 'muted' }, window.mousikiDesktop ? 'Looks through all folders and drives on this PC.' : 'Songs of 30 seconds or longer. Files are played where they are.')),
     section('Radio', state.hiddenRadio.length
       ? h('div', { className: 'row-actions' }, button(`Show ${state.hiddenRadio.length} hidden ${state.hiddenRadio.length === 1 ? 'station' : 'stations'}`, async () => { state.hiddenRadio = []; await db.set('hiddenRadio', []); render(); }))
       : h('p', { className: 'muted' }, 'Hide a station from its ⋯ menu in Radio. Hidden stations are listed here.')),
@@ -732,7 +733,8 @@ function renderMini() {
       wide(iconBtn('prev', 'Previous', () => player.prev())),
       playButton(), iconBtn('next', 'Next', () => player.next()),
       wide(repeatButton(renderMini))),
-    h('div', { className: 'quick' }, sleepButton(), likeButton(t)),
+    h('div', { className: 'quick' }, sleepButton(), likeButton(t),
+      window.mousikiDesktop?.player && iconBtn('miniplayer', 'Open Miniplayer', () => window.mousikiDesktop.player.open())),
     canSetVolume ? h('label', { className: 'vol wide' }, icon('volume'), h('input', { type: 'range', min: 0, max: 100, value: Math.round(player.volume * 100), 'aria-label': 'Volume', oninput: (e) => player.setVolume(e.target.value / 100) })) : '',
     h('span', { className: 'bar' }));
   // Redrawing must not throw away the keyboard or TV remote focus.
@@ -896,6 +898,7 @@ player.addEventListener('bitperfect', () => document.querySelectorAll('.bit-perf
 player.addEventListener('queue', () => { if (!now.hidden && panel === 'queue') renderNow(); });
 player.addEventListener('time', updateTime);
 player.addEventListener('message', (e) => toast(e.detail));
+initDesktop({ player, isFav, toggleFav });
 
 // ---- Global events ----
 function back() {

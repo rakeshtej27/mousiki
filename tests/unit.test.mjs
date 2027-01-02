@@ -106,7 +106,7 @@ test('Android songs become playable local tracks', () => {
 });
 
 test('desktop scan finds music and serves byte ranges only for scanned files', async () => {
-  const library = createRequire(import.meta.url)('../scripts/local-library.js');
+  const library = createRequire(import.meta.url)('../electron/library.js');
   const dir = mkdtempSync(join(tmpdir(), 'mk-music-'));
   mkdirSync(join(dir, 'album'));
   const bytes = Buffer.alloc(40000, 1);
